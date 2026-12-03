@@ -1,101 +1,110 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
-from __future__ import print_function
-
+import argparse
+import enum
 import os
 import re
 from collections import defaultdict
-
-import llnl.util.tty as tty
+from typing import Dict, Generator
 
 import spack.paths
-from spack.util.executable import which
+from spack.util import tty
 
-description = 'list and check license headers on files in spack'
-section = "developer"
+description = "list and check license headers on files in spack"
+section = "query"
 level = "long"
 
-#: need the git command to check new files
-git = which('git')
-
 #: SPDX license id must appear in the first <license_lines> lines of a file
-license_lines = 7
+license_lines = 6
 
 #: Spack's license identifier
 apache2_mit_spdx = "(Apache-2.0 OR MIT)"
 
+subdirs = ("bin", "lib", "share", ".github")
+
 #: regular expressions for licensed files.
-licensed_files = [
+licensed_files_patterns = [
     # spack scripts
-    r'^bin/spack$',
-    r'^bin/spack-python$',
-    r'^bin/sbang$',
-
-    # all of spack core
-    r'^lib/spack/spack/.*\.py$',
-    r'^lib/spack/spack/.*\.sh$',
-    r'^lib/spack/llnl/.*\.py$',
-    r'^lib/spack/env/cc$',
-
+    r"^bin/spack$",
+    r"^bin/spack\.bat$",
+    r"^bin/spack\.ps1$",
+    r"^bin/spack_pwsh\.ps1$",
+    r"^bin/sbang$",
+    r"^bin/spack-python$",
+    # all of spack core except unparse
+    r"^lib/spack/spack/(?!vendor/|util/unparse|util/ctest_log_parser|test/util/unparse).*\.py$",
+    r"^lib/spack/spack/.*\.sh$",
+    r"^lib/spack/spack/.*\.lp$",
+    # 1 file in vendored packages
+    r"^lib/spack/spack/vendor/__init__.py$",
+    # special case some test data files that have license headers
+    r"^lib/spack/spack/test/data/style/broken.dummy",
+    r"^lib/spack/spack/test/data/unparse/.*\.txt",
     # rst files in documentation
-    r'^lib/spack/docs/(?!command_index|spack|llnl).*\.rst$',
-    r'^lib/spack/docs/.*\.py$',
-
-    # 2 files in external
-    r'^lib/spack/external/__init__.py$',
-    r'^lib/spack/external/ordereddict_backport.py$',
-
+    r"^lib/spack/docs/(?!command_index|spack).*\.rst$",
+    r"^lib/spack/docs/(?!\.spack/|\.spack-env/).*\.py$",
+    r"^lib/spack/docs/spack.yaml$",
     # shell scripts in share
-    r'^share/spack/.*\.sh$',
-    r'^share/spack/.*\.bash$',
-    r'^share/spack/.*\.csh$',
-    r'^share/spack/qa/run-[^/]*$',
-
-    # all packages
-    r'^var/spack/repos/.*/package.py$'
-]
-
-#: licensed files that can have LGPL language in them
-#: so far, just this command -- so it can find LGPL things elsewhere
-lgpl_exceptions = [
-    r'lib/spack/spack/cmd/license.py',
-    r'lib/spack/spack/test/cmd/license.py',
+    r"^share/spack/.*\.sh$",
+    r"^share/spack/.*\.bash$",
+    r"^share/spack/.*\.csh$",
+    r"^share/spack/.*\.fish$",
+    r"^share/spack/setup-env\.ps1$",
+    r"^share/spack/qa/run-[^/]*$",
+    r"^share/spack/qa/*.py$",
+    r"^share/spack/bash/spack-completion.in$",
+    # action workflows
+    r"^.github/actions/.*\.py$",
 ]
 
 
-def _all_spack_files(root=spack.paths.prefix):
-    """Generates root-relative paths of all files in the spack repository."""
-    visited = set()
-    for cur_root, folders, files in os.walk(root):
-        for filename in files:
-            path = os.path.realpath(os.path.join(cur_root, filename))
+def _licensed_files(root: str = spack.paths.prefix) -> Generator[str, None, None]:
+    """Generates paths of licensed files."""
+    licensed_files = re.compile("|".join(f"(?:{pattern})" for pattern in licensed_files_patterns))
+    dirs = [
+        os.path.join(root, subdir)
+        for subdir in subdirs
+        if os.path.isdir(os.path.join(root, subdir))
+    ]
 
-            if path not in visited:
-                yield os.path.relpath(path, root)
-                visited.add(path)
-
-
-def _licensed_files(root=spack.paths.prefix):
-    for relpath in _all_spack_files(root):
-        if any(regex.match(relpath) for regex in licensed_files):
-            yield relpath
+    while dirs:
+        with os.scandir(dirs.pop()) as it:
+            for entry in it:
+                if entry.is_dir(follow_symlinks=False):
+                    dirs.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    relpath = os.path.relpath(entry.path, root)
+                    if licensed_files.match(relpath):
+                        yield relpath
 
 
 def list_files(args):
     """list files in spack that should have license headers"""
-    for relpath in sorted(_licensed_files()):
+    for relpath in sorted(_licensed_files(args.root)):
         print(os.path.join(spack.paths.spack_root, relpath))
 
 
 # Error codes for license verification. All values are chosen such that
 # bool(value) evaluates to True
-OLD_LICENSE, SPDX_MISMATCH, GENERAL_MISMATCH = range(1, 4)
+class ErrorType(enum.Enum):
+    SPDX_MISMATCH = 1
+    NOT_IN_FIRST_N_LINES = 2
+    GENERAL_MISMATCH = 3
 
 
-class LicenseError(object):
+#: regexes for valid license lines at tops of files
+license_line_regexes = [
+    r"Copyright (Spack|sbang) [Pp]roject [Dd]evelopers\. See COPYRIGHT file for details.",
+    r"",
+    r"SPDX-License-Identifier: \(Apache-2\.0 OR MIT\)",
+]
+
+
+class LicenseError:
+    error_counts: Dict[ErrorType, int]
+
     def __init__(self):
         self.error_counts = defaultdict(int)
 
@@ -107,59 +116,43 @@ class LicenseError(object):
 
     def error_messages(self):
         total = sum(self.error_counts.values())
-        missing = self.error_counts[GENERAL_MISMATCH]
-        spdx_mismatch = self.error_counts[SPDX_MISMATCH]
-        old_license = self.error_counts[OLD_LICENSE]
+        missing = self.error_counts[ErrorType.GENERAL_MISMATCH]
+        lines = self.error_counts[ErrorType.NOT_IN_FIRST_N_LINES]
+        spdx_mismatch = self.error_counts[ErrorType.SPDX_MISMATCH]
         return (
-            '%d improperly licensed files' % (total),
-            'files with wrong SPDX-License-Identifier:   %d' % spdx_mismatch,
-            'files with old license header:              %d' % old_license,
-            'files not containing expected license:      %d' % missing)
+            f"{total} improperly licensed files",
+            f"files with wrong SPDX-License-Identifier:   {spdx_mismatch}",
+            f"files without license in first {license_lines} lines:     {lines}",
+            f"files not containing expected license:      {missing}",
+        )
 
 
 def _check_license(lines, path):
-    license_lines = [
-        r'Copyright 2013-(?:201[789]|202\d) Lawrence Livermore National Security, LLC and other',  # noqa: E501
-        r'Spack Project Developers\. See the top-level COPYRIGHT file for details.',  # noqa: E501
-        r'SPDX-License-Identifier: \(Apache-2\.0 OR MIT\)'
-    ]
+    def sanitize(line):
+        return re.sub(r"^[\s#\%\.\:]*", "", line).rstrip()
 
-    strict_date = r'Copyright 2013-2020'
+    for i, line in enumerate(lines):
+        if all(
+            re.match(regex, sanitize(lines[i + j])) for j, regex in enumerate(license_line_regexes)
+        ):
+            return
 
-    found = []
-
-    for line in lines:
-        line = re.sub(r'^[\s#\.]*', '', line)
-        line = line.rstrip()
-        for i, license_line in enumerate(license_lines):
-            if re.match(license_line, line):
-                # The first line of the license contains the copyright date.
-                # We allow it to be out of date but print a warning if it is
-                # out of date.
-                if i == 0:
-                    if not re.search(strict_date, line):
-                        tty.debug('{0}: copyright date mismatch'.format(path))
-                found.append(i)
-
-    if len(found) == len(license_lines) and found == list(sorted(found)):
-        return
-
-    def old_license(line, path):
-        if re.search('This program is free software', line):
-            print('{0}: has old LGPL license header'.format(path))
-            return OLD_LICENSE
+        if i >= (license_lines - len(license_line_regexes)):
+            print(f"{path}: License not found in first {license_lines} lines")
+            return ErrorType.NOT_IN_FIRST_N_LINES
 
     # If the SPDX identifier is present, then there is a mismatch (since it
     # did not match the above regex)
     def wrong_spdx_identifier(line, path):
-        m = re.search(r'SPDX-License-Identifier: ([^\n]*)', line)
+        m = re.search(r"SPDX-License-Identifier: ([^\n]*)", line)
         if m and m.group(1) != apache2_mit_spdx:
-            print('{0}: SPDX license identifier mismatch'
-                  '(expecting {1}, found {2})'
-                  .format(path, apache2_mit_spdx, m.group(1)))
-            return SPDX_MISMATCH
+            print(
+                f"{path}: SPDX license identifier mismatch "
+                f"(expecting {apache2_mit_spdx}, found {m.group(1)})"
+            )
+            return ErrorType.SPDX_MISMATCH
 
-    checks = [old_license, wrong_spdx_identifier]
+    checks = [wrong_spdx_identifier]
 
     for line in lines:
         for check in checks:
@@ -167,8 +160,8 @@ def _check_license(lines, path):
             if error:
                 return error
 
-    print('{0}: the license does not match the expected format'.format(path))
-    return GENERAL_MISMATCH
+    print(f"{path}: the license header at the top of the file does not match the expected format")
+    return ErrorType.GENERAL_MISMATCH
 
 
 def verify(args):
@@ -178,7 +171,7 @@ def verify(args):
 
     for relpath in _licensed_files(args.root):
         path = os.path.join(args.root, relpath)
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             lines = [line for line in f][:license_lines]
 
         error = _check_license(lines, path)
@@ -188,27 +181,22 @@ def verify(args):
     if license_errors.has_errors():
         tty.die(*license_errors.error_messages())
     else:
-        tty.msg('No license issues found.')
+        tty.msg("No license issues found.")
 
 
-def setup_parser(subparser):
-    sp = subparser.add_subparsers(metavar='SUBCOMMAND', dest='license_command')
-    sp.add_parser('list-files', help=list_files.__doc__)
+def setup_parser(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--root",
+        action="store",
+        default=spack.paths.prefix,
+        help="scan a different prefix for license issues",
+    )
 
-    verify_parser = sp.add_parser('verify', help=verify.__doc__)
-    verify_parser.add_argument(
-        '--root', action='store', default=spack.paths.prefix,
-        help='scan a different prefix for license issues')
+    sp = subparser.add_subparsers(metavar="SUBCOMMAND", dest="license_command")
+    sp.add_parser("list-files", help=list_files.__doc__)
+    sp.add_parser("verify", help=verify.__doc__)
 
 
 def license(parser, args):
-    if not git:
-        tty.die('spack license requires git in your environment')
-
-    licensed_files[:] = [re.compile(regex) for regex in licensed_files]
-
-    commands = {
-        'list-files': list_files,
-        'verify': verify,
-    }
+    commands = {"list-files": list_files, "verify": verify}
     return commands[args.license_command](args)

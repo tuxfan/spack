@@ -1,5 +1,4 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
@@ -7,54 +6,83 @@
 This module contains routines related to the module command for accessing and
 parsing environment modules.
 """
-import subprocess
-import os
-import sys
-import json
-import re
 
-import llnl.util.tty as tty
+import os
+import re
+import subprocess
+from typing import MutableMapping, Optional
+
+from spack.error import SpackError
+from spack.util import tty
 
 # This list is not exhaustive. Currently we only use load and unload
 # If we need another option that changes the environment, add it here.
-module_change_commands = ['load', 'swap', 'unload', 'purge', 'use', 'unuse']
-py_cmd = "'import os;import json;print(json.dumps(dict(os.environ)))'"
+module_change_commands = ["load", "swap", "unload", "purge", "use", "unuse"]
 
-# This is just to enable testing. I hate it but we can't find a better way
-_test_mode = False
+# This awk script is a posix alternative to `env -0`
+awk_cmd = r"""awk 'BEGIN{for(name in ENVIRON)""" r"""printf("%s=%s%c", name, ENVIRON[name], 0)}'"""
 
 
-def module(*args):
-    module_cmd = 'module ' + ' '.join(args) + ' 2>&1'
-    if _test_mode:
-        tty.warn('module function operating in test mode')
-        module_cmd = ". %s 2>&1" % args[1]
+def module(
+    *args: str,
+    module_template: Optional[str] = None,
+    module_src_cmd: Optional[str] = None,
+    environb: Optional[MutableMapping[bytes, bytes]] = None,
+):
+    """Run the ``module`` shell function in a ``/bin/bash`` subprocess, and either collect its
+    changes to environment variables and apply them in the current process (for ``module load``,
+    ``module swap``, etc.), or return its output as a string (for ``module show``, etc.).
+
+    This requires ``/bin/bash`` to be available on the system and ``awk`` to be in ``PATH``.
+
+    Args:
+        args: Command line arguments for the module command.
+        environb: (Binary) environment variables dictionary. If not provided, the current
+            process's environment is modified.
+    """
+    module_cmd = module_template or ("module " + " ".join(args))
+    environb = environb or os.environb
+    if b"MODULESHOME" in environb:
+        module_cmd = (
+            module_src_cmd or "source $MODULESHOME/init/bash >/dev/null 2>&1; " + module_cmd
+        )
+
     if args[0] in module_change_commands:
-        # Do the module manipulation, then output the environment in JSON
-        # and read the JSON back in the parent process to update os.environ
-        module_cmd += ' >/dev/null;' + sys.executable + ' -c %s' % py_cmd
-        module_p  = subprocess.Popen(module_cmd,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT,
-                                     shell=True,
-                                     executable="/bin/bash")
+        # Suppress module output
+        module_cmd += r" >/dev/null 2>&1; " + awk_cmd
+        module_p = subprocess.Popen(
+            module_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            shell=True,
+            executable="/bin/bash",
+            env=environb,
+        )
 
-        # Cray modules spit out warnings that we cannot supress.
-        # This hack skips to the last output (the environment)
-        env_output = str(module_p.communicate()[0].decode())
-        env = env_output.strip().split('\n')[-1]
+        new_environb = {}
+        output = module_p.communicate()[0]
+
+        # Loop over each environment variable key=value byte string
+        for entry in output.strip(b"\0").split(b"\0"):
+            # Split variable name and value
+            parts = entry.split(b"=", 1)
+            if len(parts) != 2:
+                continue
+            new_environb[parts[0]] = parts[1]
 
         # Update os.environ with new dict
-        env_dict = json.loads(env)
-        os.environ.clear()
-        os.environ.update(env_dict)
+        environb.clear()
+        environb.update(new_environb)  # novermin
+
     else:
         # Simply execute commands that don't change state and return output
-        module_p = subprocess.Popen(module_cmd,
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT,
-                                    shell=True,
-                                    executable="/bin/bash")
+        module_p = subprocess.Popen(
+            module_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            shell=True,
+            executable="/bin/bash",
+        )
         # Decode and str to return a string object in both python 2 and 3
         return str(module_p.communicate()[0].decode())
 
@@ -63,25 +91,45 @@ def load_module(mod):
     """Takes a module name and removes modules until it is possible to
     load that module. It then loads the provided module. Depends on the
     modulecmd implementation of modules used in cray and lmod.
+
+    Raises:
+        ModuleLoadError: if the module could not be loaded
     """
+    tty.debug("module_cmd.load_module: {0}".format(mod))
     # Read the module and remove any conflicting modules
     # We do this without checking that they are already installed
     # for ease of programming because unloading a module that is not
     # loaded does nothing.
-    text = module('show', mod).split()
+    text = module("show", mod).split()
     for i, word in enumerate(text):
-        if word == 'conflict':
-            module('unload', text[i + 1])
+        if word == "conflict":
+            module("unload", text[i + 1])
+
+    # Store the LOADEDMODULES before trying to load the new module
+    loaded_modules_before = os.environ.get("LOADEDMODULES", "")
+
+    # Loading a module that is already loaded is a successful no-op for
+    # module systems such as Lmod. In that case LOADEDMODULES is unchanged,
+    # so treating an unchanged value below as a failure would be incorrect.
+    if mod in loaded_modules_before.split(":"):
+        return
 
     # Load the module now that there are no conflicts
     # Some module systems use stdout and some use stderr
-    module('load', mod)
+    module("load", mod)
+
+    # Check if the module was actually loaded by comparing LOADEDMODULES
+    loaded_modules_after = os.environ.get("LOADEDMODULES", "")
+
+    # If LOADEDMODULES didn't change, the module wasn't loaded
+    if loaded_modules_before == loaded_modules_after:
+        raise ModuleLoadError(mod)
 
 
 def get_path_args_from_module_line(line):
-    if '(' in line and ')' in line:
+    if "(" in line and ")" in line:
         # Determine which lua quote symbol is being used for the argument
-        comma_index = line.index(',')
+        comma_index = line.index(",")
         cline = line[comma_index:]
         try:
             quote_index = min(cline.find(q) for q in ['"', "'"] if q in cline)
@@ -92,30 +140,51 @@ def get_path_args_from_module_line(line):
         words_and_symbols = line.split(lua_quote)
         path_arg = words_and_symbols[-2]
     else:
-        path_arg = line.split()[2]
+        # The path arg is the 3rd "word" of the line in a Tcl module
+        # OPERATION VAR_NAME PATH_ARG
+        words = line.split()
+        if len(words) > 2:
+            path_arg = words[2]
+        else:
+            return []
 
-    paths = path_arg.split(':')
+    paths = path_arg.split(":")
     return paths
 
 
-def get_path_from_module(mod):
-    """Inspects a TCL module for entries that indicate the absolute path
-    at which the library supported by said module can be found.
-    """
-    # Read the module
-    text = module('show', mod).split('\n')
+def path_from_modules(modules):
+    """Inspect a list of Tcl modules for entries that indicate the absolute
+    path at which the library supported by said module can be found.
 
-    p = get_path_from_module_contents(text, mod)
-    if p and not os.path.exists(p):
-        tty.warn("Extracted path from module does not exist:"
-                 "\n\tExtracted path: " + p)
-    return p
+    Args:
+        modules (list): module files to be loaded to get an external package
+
+    Returns:
+        Guess of the prefix path where the package
+    """
+    assert isinstance(modules, list), 'the "modules" argument must be a list'
+
+    best_choice = None
+    for module_name in modules:
+        # Read the current module and return a candidate path
+        text = module("show", module_name).split("\n")
+        candidate_path = get_path_from_module_contents(text, module_name)
+
+        if candidate_path and not os.path.exists(candidate_path):
+            msg = "Extracted path from module does not exist [module={0}, path={1}]"
+            tty.warn(msg.format(module_name, candidate_path))
+
+        # If anything is found, then it's the best choice. This means
+        # that we give preference to the last module to be loaded
+        # for packages requiring to load multiple modules in sequence
+        best_choice = candidate_path or best_choice
+    return best_choice
 
 
 def get_path_from_module_contents(text, module_name):
     tty.debug("Module name: " + module_name)
-    pkg_var_prefix = module_name.replace('-', '_').upper()
-    components = pkg_var_prefix.split('/')
+    pkg_var_prefix = module_name.replace("-", "_").upper()
+    components = pkg_var_prefix.split("/")
     # For modules with multiple components like foo/1.0.1, retrieve the package
     # name "foo" from the module name
     if len(components) > 1:
@@ -127,9 +196,9 @@ def get_path_from_module_contents(text, module_name):
     def strip_path(path, endings):
         for ending in endings:
             if path.endswith(ending):
-                return path[:-len(ending)]
-            if path.endswith(ending + '/'):
-                return path[:-(len(ending) + 1)]
+                return path[: -len(ending)]
+            if path.endswith(ending + "/"):
+                return path[: -(len(ending) + 1)]
         return path
 
     def match_pattern_and_strip(line, pattern, strip=[]):
@@ -142,44 +211,48 @@ def get_path_from_module_contents(text, module_name):
     def match_flag_and_strip(line, flag, strip=[]):
         flag_idx = line.find(flag)
         if flag_idx >= 0:
-            end = line.find(' ', flag_idx)
-            if end >= 0:
-                path = line[flag_idx + len(flag):end]
+            # Search for the first occurrence of any separator marking the end of
+            # the path.
+            separators = (" ", '"', "'")
+            occurrences = [line.find(s, flag_idx) for s in separators]
+            indices = [idx for idx in occurrences if idx >= 0]
+            if indices:
+                path = line[flag_idx + len(flag) : min(indices)]
             else:
-                path = line[flag_idx + len(flag):]
+                path = line[flag_idx + len(flag) :]
             path = strip_path(path, strip)
             path_occurrences[path] = path_occurrences.get(path, 0) + 1
 
-    lib_endings = ['/lib64', '/lib']
-    bin_endings = ['/bin']
-    man_endings = ['/share/man', '/man']
+    lib_endings = ["/lib64", "/lib"]
+    bin_endings = ["/bin"]
+    man_endings = ["/share/man", "/man"]
 
     for line in text:
         # Check entries of LD_LIBRARY_PATH and CRAY_LD_LIBRARY_PATH
-        pattern = r'\W(CRAY_)?LD_LIBRARY_PATH'
+        pattern = r"\W(CRAY_)?LD_LIBRARY_PATH"
         match_pattern_and_strip(line, pattern, lib_endings)
 
         # Check {name}_DIR entries
-        pattern = r'\W{0}_DIR'.format(pkg_var_prefix)
+        pattern = r"\W{0}_DIR".format(pkg_var_prefix)
         match_pattern_and_strip(line, pattern)
 
         # Check {name}_ROOT entries
-        pattern = r'\W{0}_ROOT'.format(pkg_var_prefix)
+        pattern = r"\W{0}_ROOT".format(pkg_var_prefix)
         match_pattern_and_strip(line, pattern)
 
         # Check entries that update the PATH variable
-        pattern = r'\WPATH'
+        pattern = r"\WPATH"
         match_pattern_and_strip(line, pattern, bin_endings)
 
         # Check entries that update the MANPATH variable
-        pattern = r'MANPATH'
+        pattern = r"MANPATH"
         match_pattern_and_strip(line, pattern, man_endings)
 
         # Check entries that add a `-rpath` flag to a variable
-        match_flag_and_strip(line, '-rpath', lib_endings)
+        match_flag_and_strip(line, "-rpath", lib_endings)
 
         # Check entries that add a `-L` flag to a variable
-        match_flag_and_strip(line, '-L', lib_endings)
+        match_flag_and_strip(line, "-L", lib_endings)
 
     # Whichever path appeared most in the module, we assume is the correct path
     if len(path_occurrences) > 0:
@@ -187,3 +260,10 @@ def get_path_from_module_contents(text, module_name):
 
     # Unable to find path in module
     return None
+
+
+class ModuleLoadError(SpackError):
+    """Raised when a module cannot be loaded."""
+
+    def __init__(self, module):
+        super().__init__(f"Module '{module}' could not be loaded.")

@@ -1,53 +1,67 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
 import argparse
-
-import llnl.util.tty as tty
-from llnl.util.tty.colify import colify
+import sys
 
 import spack.cmd
-import spack.cmd.common.arguments as arguments
-import spack.environment as ev
-import spack.repo
+import spack.context
 import spack.store
+from spack.active_environment import active_environment
+from spack.cmd.common import arguments
+from spack.solver.input_analysis import create_graph_analyzer
+from spack.util import tty
+from spack.util.tty.colify import colify
 
 description = "show dependencies of a package"
-section = "basic"
+section = "query"
 level = "long"
 
 
-def setup_parser(subparser):
+def setup_parser(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
-        '-i', '--installed', action='store_true', default=False,
-        help="List installed dependencies of an installed spec, "
-        "instead of possible dependencies of a package.")
+        "-i",
+        "--installed",
+        action="store_true",
+        default=False,
+        help="list installed dependencies of an installed spec "
+        "instead of possible dependencies of a package",
+    )
     subparser.add_argument(
-        '-t', '--transitive', action='store_true', default=False,
-        help="show all transitive dependencies")
-    arguments.add_common_arguments(subparser, ['deptype'])
+        "-t",
+        "--transitive",
+        action="store_true",
+        default=False,
+        help="show all transitive dependencies",
+    )
+    arguments.add_common_arguments(subparser, ["deptype"])
     subparser.add_argument(
-        '-V', '--no-expand-virtuals', action='store_false', default=True,
-        dest="expand_virtuals", help="do not expand virtual dependencies")
-    subparser.add_argument(
-        'spec', nargs=argparse.REMAINDER, help="spec or package name")
+        "-V",
+        "--no-expand-virtuals",
+        action="store_false",
+        default=True,
+        dest="expand_virtuals",
+        help="do not expand virtual dependencies",
+    )
+    arguments.add_common_arguments(subparser, ["spec"])
 
 
 def dependencies(parser, args):
     specs = spack.cmd.parse_specs(args.spec)
     if len(specs) != 1:
-        tty.die("spack dependencies takes only one spec.")
+        args.subparser.error("takes only one spec")
 
     if args.installed:
-        env = ev.get_env(args, 'dependencies')
+        env = active_environment()
         spec = spack.cmd.disambiguate_spec(specs[0], env)
 
-        format_string = '{name}{@version}{%compiler}{/hash:7}'
-        tty.msg("Dependencies of %s" % spec.format(format_string, color=True))
-        deps = spack.store.db.installed_relatives(
-            spec, 'children', args.transitive, deptype=args.deptype)
+        format_string = "{name}{@version}{/hash:7}{%compiler}"
+        if sys.stdout.isatty():
+            tty.msg("Dependencies of %s" % spec.format(format_string, color=True))
+        deps = spack.store.STORE.db.installed_relatives(
+            spec, "children", args.transitive, deptype=args.deptype
+        )
         if deps:
             spack.cmd.display_specs(deps, long=True)
         else:
@@ -55,19 +69,16 @@ def dependencies(parser, args):
 
     else:
         spec = specs[0]
-
-        if not spec.virtual:
-            packages = [spec.package]
-        else:
-            packages = [
-                spack.repo.get(s.name)
-                for s in spack.repo.path.providers_for(spec)]
-
-        dependencies = set()
-        for pkg in packages:
-            possible = pkg.possible_dependencies(
-                args.transitive, args.expand_virtuals, deptype=args.deptype)
-            dependencies.update(possible)
+        dependencies, virtuals, _ = create_graph_analyzer(
+            spack.context.default()
+        ).possible_dependencies(
+            spec,
+            transitive=args.transitive,
+            expand_virtuals=args.expand_virtuals,
+            allowed_deps=args.deptype,
+        )
+        if not args.expand_virtuals:
+            dependencies.update(virtuals)
 
         if spec.name in dependencies:
             dependencies.remove(spec.name)

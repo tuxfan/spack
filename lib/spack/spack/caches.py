@@ -1,88 +1,71 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
 """Caches used by Spack to store data"""
-import os
 
-import llnl.util.lang
-from llnl.util.filesystem import mkdirp
+from typing import cast
 
-import spack.error
-import spack.paths
 import spack.config
 import spack.fetch_strategy
+import spack.paths
 import spack.util.file_cache
-import spack.util.path
+import spack.util.lang
 
 
-def _misc_cache():
-    """The ``misc_cache`` is Spack's cache for small data.
+def misc_cache_location(*, config: spack.config.Configuration) -> str:
+    """The ``MISC_CACHE`` is Spack's cache for small data.
 
-    Currently the ``misc_cache`` stores indexes for virtual dependency
+    Currently the ``MISC_CACHE`` stores indexes for virtual dependency
     providers and for which packages provide which tags.
     """
-    path = spack.config.get('config:misc_cache')
-    if not path:
-        path = os.path.join(spack.paths.user_config_path, 'cache')
-    path = spack.util.path.canonicalize_path(path)
+    path = config.get("config:misc_cache", spack.paths.default_misc_cache_path)
+    return spack.config.canonicalize_path(path, config=config)
 
-    return spack.util.file_cache.FileCache(path)
+
+def misc_cache(*, config: spack.config.Configuration) -> spack.util.file_cache.FileCache:
+    """Return a ``FileCache`` rooted at the misc-cache location derived from ``config``."""
+    return spack.util.file_cache.FileCache(
+        misc_cache_location(config=config), enable_lock=config.get("config:locks", True)
+    )
+
+
+def _create_global_misc_cache() -> spack.util.file_cache.FileCache:
+    """Build the misc cache from the global configuration."""
+    return misc_cache(config=spack.config.CONFIG)
 
 
 #: Spack's cache for small data
-misc_cache = llnl.util.lang.Singleton(_misc_cache)
+MISC_CACHE = cast(
+    spack.util.file_cache.FileCache, spack.util.lang.Singleton(_create_global_misc_cache)
+)
 
 
-def _fetch_cache():
+def fetch_cache_location(*, config: spack.config.Configuration) -> str:
     """Filesystem cache of downloaded archives.
 
     This prevents Spack from repeatedly fetch the same files when
     building the same package different ways or multiple times.
     """
-    path = spack.config.get('config:source_cache')
+    path = config.get("config:source_cache")
     if not path:
-        path = os.path.join(spack.paths.var_path, "cache")
-    path = spack.util.path.canonicalize_path(path)
-
-    return spack.fetch_strategy.FsCache(path)
+        path = spack.paths.default_fetch_cache_path
+    return spack.config.canonicalize_path(path, config=config)
 
 
-class MirrorCache(object):
-    def __init__(self, root):
-        self.root = os.path.abspath(root)
+def fetch_cache(config: spack.config.Configuration) -> spack.fetch_strategy.FsCache:
+    """Returns Spack's local cache for downloaded source archives, as configured in ``config``."""
+    return spack.fetch_strategy.FsCache(fetch_cache_location(config=config))
+
+
+class MirrorCache(spack.fetch_strategy.FsCacheBase):
+    def __init__(self, root, skip_unstable_versions):
+        super().__init__(root)
+        self.skip_unstable_versions = skip_unstable_versions
 
     def store(self, fetcher, relative_dest):
-        """Fetch and relocate the fetcher's target into our mirror cache."""
+        """Fetch and relocate the fetcher's target into our mirror cache.
 
-        # Note this will archive package sources even if they would not
-        # normally be cached (e.g. the current tip of an hg/git branch)
-        dst = os.path.join(self.root, relative_dest)
-        mkdirp(os.path.dirname(dst))
-        fetcher.archive(dst)
-
-    def symlink(self, mirror_ref):
-        """Symlink a human readible path in our mirror to the actual
-        storage location."""
-
-        cosmetic_path = os.path.join(self.root, mirror_ref.cosmetic_path)
-        storage_path = os.path.join(self.root, mirror_ref.storage_path)
-        relative_dst = os.path.relpath(
-            storage_path,
-            start=os.path.dirname(cosmetic_path))
-
-        if not os.path.exists(cosmetic_path):
-            if os.path.lexists(cosmetic_path):
-                # In this case the link itself exists but it is broken: remove
-                # it and recreate it (in order to fix any symlinks broken prior
-                # to https://github.com/spack/spack/pull/13908)
-                os.unlink(cosmetic_path)
-            mkdirp(os.path.dirname(cosmetic_path))
-            os.symlink(relative_dst, cosmetic_path)
-
-
-#: Spack's local cache for downloaded source archives
-fetch_cache = llnl.util.lang.Singleton(_fetch_cache)
-
-mirror_cache = None
+        Note: archives package sources even if not normally cached (e.g. tip of hg/git branch).
+        """
+        super().store(fetcher, relative_dest)

@@ -1,269 +1,222 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
+"""Tools to produce reports of spec installations or tests"""
 
-"""Tools to produce reports of spec installations"""
-import codecs
 import collections
-import functools
+import gzip
+import os
 import time
 import traceback
+from typing import Optional
 
-import llnl.util.lang
-import spack.build_environment
-import spack.fetch_strategy
-import spack.package
-from spack.reporter import Reporter
-from spack.reporters.cdash import CDash
-from spack.reporters.junit import JUnit
+import spack.error
+import spack.store
 
-report_writers = {
-    None: Reporter,
-    'junit': JUnit,
-    'cdash': CDash
-}
+reporter = None
+report_file = None
 
-#: Allowed report formats
-valid_formats = list(report_writers.keys())
-
-__all__ = [
-    'valid_formats',
-    'collect_info'
-]
+Property = collections.namedtuple("Property", ["name", "value"])
 
 
-def fetch_package_log(pkg):
-    try:
-        with codecs.open(pkg.build_log_path, 'r', 'utf-8') as f:
-            return ''.join(f.readlines())
-    except Exception:
-        return 'Cannot open build log for {0}'.format(
-            pkg.spec.cshort_spec
-        )
+class Record(dict):
+    """Data class that provides attr-style access to a dictionary
 
+    Attributes beginning with ``_`` are reserved for the Record class itself."""
 
-class InfoCollector(object):
-    """Decorates PackageBase.do_install to collect information
-    on the installation of certain specs.
+    def __getattr__(self, name):
+        # only called if no attribute exists
+        if name in self:
+            return self[name]
+        raise AttributeError(f"Record for {self.name} has no attribute {name}")
 
-    When exiting the context this change will be rolled-back.
-
-    The data collected is available through the ``specs``
-    attribute once exited, and it's organized as a list where
-    each item represents the installation of one of the spec.
-
-    Args:
-        specs (list of Spec): specs whose install information will
-           be recorded
-    """
-    #: Backup of PackageBase.do_install
-    _backup_do_install = spack.package.PackageBase.do_install
-
-    def __init__(self, specs):
-        #: Specs that will be installed
-        self.input_specs = specs
-        #: This is where we record the data that will be included
-        #: in our report.
-        self.specs = []
-
-    def __enter__(self):
-        # Initialize the spec report with the data that is available upfront.
-        for input_spec in self.input_specs:
-            name_fmt = '{0}_{1}'
-            name = name_fmt.format(input_spec.name,
-                                   input_spec.dag_hash(length=7))
-
-            spec = {
-                'name': name,
-                'nerrors': None,
-                'nfailures': None,
-                'npackages': None,
-                'time': None,
-                'timestamp': time.strftime(
-                    "%a, %d %b %Y %H:%M:%S", time.gmtime()
-                ),
-                'properties': [],
-                'packages': []
-            }
-
-            self.specs.append(spec)
-
-            Property = collections.namedtuple('Property', ['name', 'value'])
-            spec['properties'].append(
-                Property('architecture', input_spec.architecture)
-            )
-            spec['properties'].append(
-                Property('compiler', input_spec.compiler))
-
-            # Check which specs are already installed and mark them as skipped
-            for dep in filter(lambda x: x.package.installed,
-                              input_spec.traverse()):
-                package = {
-                    'name': dep.name,
-                    'id': dep.dag_hash(),
-                    'elapsed_time': '0.0',
-                    'result': 'skipped',
-                    'message': 'Spec already installed'
-                }
-                spec['packages'].append(package)
-
-        def gather_info(do_install):
-            """Decorates do_install to gather useful information for
-            a CI report.
-
-            It's defined here to capture the environment and build
-            this context as the installations proceed.
-            """
-            @functools.wraps(do_install)
-            def wrapper(pkg, *args, **kwargs):
-
-                # We accounted before for what is already installed
-                installed_on_entry = pkg.installed
-
-                package = {
-                    'name': pkg.name,
-                    'id': pkg.spec.dag_hash(),
-                    'elapsed_time': None,
-                    'result': None,
-                    'message': None,
-                    'installed_from_binary_cache': False
-                }
-
-                start_time = time.time()
-                value = None
-                try:
-
-                    value = do_install(pkg, *args, **kwargs)
-                    package['result'] = 'success'
-                    package['stdout'] = fetch_package_log(pkg)
-                    package['installed_from_binary_cache'] = \
-                        pkg.installed_from_binary_cache
-                    if installed_on_entry:
-                        return
-
-                except spack.build_environment.InstallError as e:
-                    # An InstallError is considered a failure (the recipe
-                    # didn't work correctly)
-                    package['result'] = 'failure'
-                    package['message'] = e.message or 'Installation failure'
-                    package['stdout'] = fetch_package_log(pkg)
-                    package['stdout'] += package['message']
-                    package['exception'] = e.traceback
-
-                except (Exception, BaseException) as e:
-                    # Everything else is an error (the installation
-                    # failed outside of the child process)
-                    package['result'] = 'error'
-                    package['stdout'] = fetch_package_log(pkg)
-                    package['message'] = str(e) or 'Unknown error'
-                    package['exception'] = traceback.format_exc()
-
-                finally:
-                    package['elapsed_time'] = time.time() - start_time
-
-                # Append the package to the correct spec report. In some
-                # cases it may happen that a spec that is asked to be
-                # installed explicitly will also be installed as a
-                # dependency of another spec. In this case append to both
-                # spec reports.
-                for s in llnl.util.lang.dedupe([pkg.spec.root, pkg.spec]):
-                    name = name_fmt.format(s.name, s.dag_hash(length=7))
-                    try:
-                        item = next((
-                            x for x in self.specs
-                            if x['name'] == name
-                        ))
-                        item['packages'].append(package)
-                    except StopIteration:
-                        pass
-
-                return value
-
-            return wrapper
-
-        spack.package.PackageBase.do_install = gather_info(
-            spack.package.PackageBase.do_install
-        )
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-
-        # Restore the original method in PackageBase
-        spack.package.PackageBase.do_install = InfoCollector._backup_do_install
-
-        for spec in self.specs:
-            spec['npackages'] = len(spec['packages'])
-            spec['nfailures'] = len(
-                [x for x in spec['packages'] if x['result'] == 'failure']
-            )
-            spec['nerrors'] = len(
-                [x for x in spec['packages'] if x['result'] == 'error']
-            )
-            spec['time'] = sum([
-                float(x['elapsed_time']) for x in spec['packages']
-            ])
-
-
-class collect_info(object):
-    """Collects information to build a report while installing
-    and dumps it on exit.
-
-    If the format name is not ``None``, this context manager
-    decorates PackageBase.do_install when entering the context
-    and unrolls the change when exiting.
-
-    Within the context, only the specs that are passed to it
-    on initialization will be recorded for the report. Data from
-    other specs will be discarded.
-
-    Examples:
-
-        .. code-block:: python
-
-            # The file 'junit.xml' is written when exiting
-            # the context
-            specs = [Spec('hdf5').concretized()]
-            with collect_info(specs, 'junit', 'junit.xml'):
-                # A report will be generated for these specs...
-                for spec in specs:
-                    spec.do_install()
-                # ...but not for this one
-                Spec('zlib').concretized().do_install()
-
-    Args:
-        format_name (str or None): one of the supported formats
-        args (dict): args passed to spack install
-
-    Raises:
-        ValueError: when ``format_name`` is not in ``valid_formats``
-    """
-    def __init__(self, format_name, args):
-        self.filename = None
-        if args.cdash_upload_url:
-            self.format_name = 'cdash'
-            self.filename = 'cdash_report'
+    def __setattr__(self, name, value):
+        if name.startswith("_"):
+            super().__setattr__(name, value)
         else:
-            self.format_name = format_name
-        # Check that the format is valid.
-        if self.format_name not in valid_formats:
-            raise ValueError('invalid report type: {0}'
-                             .format(self.format_name))
-        self.report_writer = report_writers[self.format_name](args)
+            self[name] = value
 
-    def concretization_report(self, msg):
-        self.report_writer.concretization_report(self.filename, msg)
 
-    def __enter__(self):
-        if self.format_name:
-            # Start the collector and patch PackageBase.do_install
-            self.collector = InfoCollector(self.specs)
-            self.collector.__enter__()
+class RequestRecord(Record):
+    """Data class for recording outcomes for an entire DAG
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.format_name:
-            # Close the collector and restore the
-            # original PackageBase.do_install
-            self.collector.__exit__(exc_type, exc_val, exc_tb)
+    Each BuildRequest in the installer and each root spec in a TestSuite generates a
+    RequestRecord. The ``packages`` list of the RequestRecord is a list of SpecRecord
+    objects recording individual data for each node in the Spec represented by the
+    RequestRecord.
 
-            report_data = {'specs': self.collector.specs}
-            self.report_writer.build_report(self.filename, report_data)
+    These data classes are collated by the reporters in lib/spack/spack/reporters
+    """
+
+    def __init__(self, spec):
+        super().__init__()
+        self._spec = spec
+        self.name = spec.name
+        self.nerrors = None
+        self.nfailures = None
+        self.npackages = None
+        self.time = None
+        self.timestamp = time.strftime("%a, %d %b %Y %H:%M:%S", time.gmtime())
+        self.properties = [
+            Property("architecture", spec.architecture)
+            # Property("compiler", spec.compiler),
+        ]
+        self.packages = []
+
+    def skip_installed(self):
+        """Insert records for all nodes in the DAG that are no-ops for this request"""
+        with spack.store.STORE.db.read_transaction():
+            for dep in filter(
+                lambda x: spack.store.STORE.db.installed(x) or x.external, self._spec.traverse()
+            ):
+                record = InstallRecord(dep)
+                record.skip(msg="Spec external or already installed")
+                self.packages.append(record)
+
+    def append_record(self, record):
+        self.packages.append(record)
+
+    def summarize(self):
+        """Construct request-level summaries of the individual records"""
+        self.npackages = len(self.packages)
+        self.nfailures = len([r for r in self.packages if r.result == "failure"])
+        self.nerrors = len([r for r in self.packages if r.result == "error"])
+        self.time = sum(float(r.elapsed_time or 0.0) for r in self.packages)
+
+
+class SpecRecord(Record):
+    """Individual record for a single spec within a request"""
+
+    def __init__(self, spec):
+        super().__init__()
+        self._spec = spec
+        self._package = spec.package
+        self._start_time = None
+        self.name = spec.name
+        self.id = spec.dag_hash()
+        self.elapsed_time = None
+
+    def start(self):
+        self._start_time = time.time()
+
+    def skip(self, msg):
+        self.result = "skipped"
+        self.elapsed_time = 0.0
+        self.message = msg
+
+    def fetch_log(self, log_path: Optional[str] = None) -> str:
+        """Fetch the log for this spec record. Subclasses should override."""
+        return ""
+
+    def fail(self, exc, log_path: Optional[str] = None):
+        """Record failure based on exception type
+
+        Errors wrapped by spack.error.InstallError are "failures"
+        Other exceptions are "errors".
+        """
+        if isinstance(exc, spack.error.InstallError):
+            self.result = "failure"
+            self.message = exc.message or "Installation failure"
+            self.exception = exc.traceback
+        else:
+            self.result = "error"
+            self.message = str(exc) or "Unknown error"
+            self.exception = traceback.format_exc()
+        self.stdout = self.fetch_log(log_path) + self.message
+        assert self._start_time, "Start time is None"
+        self.elapsed_time = time.time() - self._start_time
+
+    def succeed(self, log_path: Optional[str] = None):
+        """Record success for this spec"""
+        self.result = "success"
+        self.stdout = self.fetch_log(log_path)
+        assert self._start_time, "Start time is None"
+        self.elapsed_time = time.time() - self._start_time
+
+
+class InstallRecord(SpecRecord):
+    """Record class with specialization for install logs."""
+
+    def __init__(self, spec):
+        super().__init__(spec)
+        self.installed_from_binary_cache = None
+
+    def fetch_log(self, log_path: Optional[str] = None) -> str:
+        """Install log comes from log_path if provided, install prefix, or stage dir."""
+        try:
+            if log_path and os.path.exists(log_path):
+                stream = open(log_path, encoding="utf-8", errors="replace")
+            elif os.path.exists(self._package.install_log_path):
+                stream = gzip.open(
+                    self._package.install_log_path, "rt", encoding="utf-8", errors="replace"
+                )
+            else:
+                stream = open(self._package.log_path, encoding="utf-8", errors="replace")
+            with stream as f:
+                return f.read()
+        except OSError:
+            return f"Cannot open log for {self._spec.cshort_spec}"
+
+    def succeed(self, log_path: Optional[str] = None):
+        super().succeed(log_path)
+        self.installed_from_binary_cache = self._package.installed_from_binary_cache
+
+
+class NullInstallRecord(InstallRecord):
+    """No-op drop-in for InstallRecord when no reporter is configured.
+
+    Avoids reading log files from disk on every completed build."""
+
+    def start(self) -> None:
+        pass
+
+    def succeed(self, log_path: Optional[str] = None) -> None:
+        pass
+
+    def fail(self, exc, log_path: Optional[str] = None) -> None:
+        pass
+
+    def skip(self, msg: str = "") -> None:
+        pass
+
+
+class NullRequestRecord(RequestRecord):
+    """No-op drop-in for RequestRecord when no reporter is configured.
+
+    Avoids traversing the DAG and accumulating data that will not be reported."""
+
+    def __init__(self) -> None:
+        dict.__init__(self)
+
+    def skip_installed(self) -> None:
+        pass
+
+    def append_record(self, record) -> None:
+        pass
+
+    def summarize(self) -> None:
+        pass
+
+
+class TestRecord(SpecRecord):
+    """Record class with specialization for test logs."""
+
+    def __init__(self, spec, directory):
+        super().__init__(spec)
+        self.directory = directory
+
+    def fetch_log(self, log_path: Optional[str] = None) -> str:
+        """Get output from test log"""
+        log_file = os.path.join(self.directory, self._package.test_suite.test_log_name(self._spec))
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as stream:
+                return "".join(stream.readlines())
+        except Exception:
+            return f"Cannot open log for {self._spec.cshort_spec}"
+
+    def succeed(self, externals):
+        """Test reports skip externals by default."""
+        if self._spec.external and not externals:
+            return self.skip(msg="Skipping test of external package")
+
+        super().succeed()

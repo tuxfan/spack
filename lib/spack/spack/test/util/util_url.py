@@ -1,304 +1,148 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
 """Test Spack's URL handling utility functions."""
+
 import os
-import os.path
-import spack.paths
+import pathlib
+import urllib.parse
+
+import pytest
+
+import spack.util.path
 import spack.util.url as url_util
+from spack.util.filesystem import working_dir
 
 
-def test_url_parse():
-    parsed = url_util.parse('/path/to/resource')
-    assert(parsed.scheme == 'file')
-    assert(parsed.netloc == '')
-    assert(parsed.path == '/path/to/resource')
+def test_url_local_file_path(tmp_path: pathlib.Path):
+    # Create a file
+    path = str(tmp_path / "hello.txt")
+    with open(path, "wb") as f:
+        f.write(b"hello world")
 
-    parsed = url_util.parse('/path/to/resource', scheme='fake')
-    assert(parsed.scheme == 'fake')
-    assert(parsed.netloc == '')
-    assert(parsed.path == '/path/to/resource')
+    assert url_util.path_to_file_url(path).startswith("file://")
 
-    parsed = url_util.parse('file:///path/to/resource')
-    assert(parsed.scheme == 'file')
-    assert(parsed.netloc == '')
-    assert(parsed.path == '/path/to/resource')
+    # Go from path -> url -> path.
+    roundtrip = url_util.local_file_path(url_util.path_to_file_url(path))
 
-    parsed = url_util.parse('file:///path/to/resource', scheme='fake')
-    assert(parsed.scheme == 'file')
-    assert(parsed.netloc == '')
-    assert(parsed.path == '/path/to/resource')
+    # Verify it's the same file.
+    assert os.path.samefile(roundtrip, path)
 
-    parsed = url_util.parse('file://path/to/resource')
-    assert(parsed.scheme == 'file')
-    assert(parsed.netloc == '')
-    expected = os.path.abspath(os.path.join('path', 'to', 'resource'))
-    assert(parsed.path == expected)
-
-    parsed = url_util.parse('https://path/to/resource')
-    assert(parsed.scheme == 'https')
-    assert(parsed.netloc == 'path')
-    assert(parsed.path == '/to/resource')
-
-    spack_root = spack.paths.spack_root
-    parsed = url_util.parse('$spack')
-    assert(parsed.scheme == 'file')
-    assert(parsed.netloc == '')
-    assert(parsed.path == spack_root)
-
-    parsed = url_util.parse('/a/b/c/$spack')
-    assert(parsed.scheme == 'file')
-    assert(parsed.netloc == '')
-    expected = os.path.abspath(os.path.join(
-        '/', 'a', 'b', 'c', './' + spack_root))
-    assert(parsed.path == expected)
+    # Test if it accepts urlparse objects
+    parsed = urllib.parse.urlparse(url_util.path_to_file_url(path))
+    assert os.path.samefile(url_util.local_file_path(parsed), path)
 
 
-def test_url_local_file_path():
-    spack_root = spack.paths.spack_root
-
-    lfp = url_util.local_file_path('/a/b/c.txt')
-    assert(lfp == '/a/b/c.txt')
-
-    lfp = url_util.local_file_path('file:///a/b/c.txt')
-    assert(lfp == '/a/b/c.txt')
-
-    lfp = url_util.local_file_path('file://a/b/c.txt')
-    expected = os.path.abspath(os.path.join('a', 'b', 'c.txt'))
-    assert(lfp == expected)
-
-    lfp = url_util.local_file_path('$spack/a/b/c.txt')
-    expected = os.path.abspath(os.path.join(spack_root, 'a', 'b', 'c.txt'))
-    assert(lfp == expected)
-
-    lfp = url_util.local_file_path('file:///$spack/a/b/c.txt')
-    expected = os.path.abspath(os.path.join(spack_root, 'a', 'b', 'c.txt'))
-    assert(lfp == expected)
-
-    lfp = url_util.local_file_path('file://$spack/a/b/c.txt')
-    expected = os.path.abspath(os.path.join(spack_root, 'a', 'b', 'c.txt'))
-    assert(lfp == expected)
-
-    # not a file:// URL - so no local file path
-    lfp = url_util.local_file_path('http:///a/b/c.txt')
-    assert(lfp is None)
-
-    lfp = url_util.local_file_path('http://a/b/c.txt')
-    assert(lfp is None)
-
-    lfp = url_util.local_file_path('http:///$spack/a/b/c.txt')
-    assert(lfp is None)
-
-    lfp = url_util.local_file_path('http://$spack/a/b/c.txt')
-    assert(lfp is None)
+def test_url_local_file_path_no_file_scheme():
+    assert url_util.local_file_path("https://example.com/hello.txt") is None
+    assert url_util.local_file_path("C:\\Program Files\\hello.txt") is None
 
 
-def test_url_join_local_paths():
-    # Resolve local link against page URL
+def test_relative_path_to_file_url(tmp_path: pathlib.Path):
+    # Create a file
+    path = str(tmp_path / "hello.txt")
+    with open(path, "wb") as f:
+        f.write(b"hello world")
 
-    # wrong:
-    assert(
-        url_util.join(
-            's3://bucket/index.html',
-            '../other-bucket/document.txt')
-        ==
-        's3://bucket/other-bucket/document.txt')
-
-    # correct - need to specify resolve_href=True:
-    assert(
-        url_util.join(
-            's3://bucket/index.html',
-            '../other-bucket/document.txt',
-            resolve_href=True)
-        ==
-        's3://other-bucket/document.txt')
-
-    # same as above: make sure several components are joined together correctly
-    assert(
-        url_util.join(
-            # with resolve_href=True, first arg is the base url; can not be
-            # broken up
-            's3://bucket/index.html',
-
-            # with resolve_href=True, remaining arguments are the components of
-            # the local href that needs to be resolved
-            '..', 'other-bucket', 'document.txt',
-            resolve_href=True)
-        ==
-        's3://other-bucket/document.txt')
-
-    # Append local path components to prefix URL
-
-    # wrong:
-    assert(
-        url_util.join(
-            'https://mirror.spack.io/build_cache',
-            'my-package',
-            resolve_href=True)
-        ==
-        'https://mirror.spack.io/my-package')
-
-    # correct - Need to specify resolve_href=False:
-    assert(
-        url_util.join(
-            'https://mirror.spack.io/build_cache',
-            'my-package',
-            resolve_href=False)
-        ==
-        'https://mirror.spack.io/build_cache/my-package')
-
-    # same as above; make sure resolve_href=False is default
-    assert(
-        url_util.join(
-            'https://mirror.spack.io/build_cache',
-            'my-package')
-        ==
-        'https://mirror.spack.io/build_cache/my-package')
-
-    # same as above: make sure several components are joined together correctly
-    assert(
-        url_util.join(
-            # with resolve_href=False, first arg is just a prefix. No
-            # resolution is done.  So, there should be no difference between
-            # join('/a/b/c', 'd/e'),
-            # join('/a/b', 'c', 'd/e'),
-            # join('/a', 'b/c', 'd', 'e'), etc.
-            'https://mirror.spack.io',
-            'build_cache',
-            'my-package')
-        ==
-        'https://mirror.spack.io/build_cache/my-package')
-
-    # file:// URL path components are *NOT* canonicalized
-    spack_root = spack.paths.spack_root
-
-    join_result = url_util.join('/a/b/c', '$spack')
-    assert(join_result == 'file:///a/b/c/$spack')  # not canonicalized
-    format_result = url_util.format(join_result)
-    # canoncalize by hand
-    expected = url_util.format(os.path.abspath(os.path.join(
-        '/', 'a', 'b', 'c', '.' + spack_root)))
-    assert(format_result == expected)
-
-    # see test_url_join_absolute_paths() for more on absolute path components
-    join_result = url_util.join('/a/b/c', '/$spack')
-    assert(join_result == 'file:///$spack')  # not canonicalized
-    format_result = url_util.format(join_result)
-    expected = url_util.format(spack_root)
-    assert(format_result == expected)
-
-    # For s3:// URLs, the "netloc" (bucket) is considered part of the path.
-    # Make sure join() can cross bucket boundaries in this case.
-    args = ['s3://bucket/a/b', 'new-bucket', 'c']
-    assert(url_util.join(*args) == 's3://bucket/a/b/new-bucket/c')
-
-    args.insert(1, '..')
-    assert(url_util.join(*args) == 's3://bucket/a/new-bucket/c')
-
-    args.insert(1, '..')
-    assert(url_util.join(*args) == 's3://bucket/new-bucket/c')
-
-    # new-bucket is now the "netloc" (bucket name)
-    args.insert(1, '..')
-    assert(url_util.join(*args) == 's3://new-bucket/c')
+    with working_dir(str(tmp_path)):
+        roundtrip = url_util.local_file_path(url_util.path_to_file_url("hello.txt"))
+        assert os.path.samefile(roundtrip, path)
 
 
-def test_url_join_absolute_paths():
-    # Handling absolute path components is a little tricky.  To this end, we
-    # distinguish "absolute path components", from the more-familiar concept of
-    # "absolute paths" as they are understood for local filesystem paths.
-    #
-    # - All absolute paths are absolute path components.  Joining a URL with
-    #   these components has the effect of completely replacing the path of the
-    #   URL with the absolute path.  These components do not specify a URL
-    #   scheme, so the scheme of the URL procuced when joining them depend on
-    #   those provided by components that came before it (file:// assumed if no
-    #   such scheme is provided).
+@pytest.mark.parametrize("resolve_href", [True, False])
+@pytest.mark.parametrize("scheme", ["http", "s3", "gs", "file", "oci"])
+def test_url_join_absolute(scheme, resolve_href):
+    """Test that joining a URL with an absolute path works the same for schemes we care about, and
+    whether we work in web browser mode or not."""
+    netloc = "" if scheme == "file" else "example.com"
+    a1 = url_util.join(f"{scheme}://{netloc}/a/b/c", "/d/e/f", resolve_href=resolve_href)
+    a2 = url_util.join(f"{scheme}://{netloc}/a/b/c", "/d", "e", "f", resolve_href=resolve_href)
+    assert a1 == a2 == f"{scheme}://{netloc}/d/e/f"
 
-    # For eaxmple:
-    p = '/path/to/resource'
-    # ...is an absolute path
+    b1 = url_util.join(f"{scheme}://{netloc}/a", "https://b.com/b", resolve_href=resolve_href)
+    b2 = url_util.join(f"{scheme}://{netloc}/a", "https://b.com", "b", resolve_href=resolve_href)
+    assert b1 == b2 == "https://b.com/b"
 
-    # http:// URL
-    assert(
-        url_util.join('http://example.com/a/b/c', p)
-        == 'http://example.com/path/to/resource')
 
-    # s3:// URL
-    # also notice how the netloc is treated as part of the path for s3:// URLs
-    assert(
-        url_util.join('s3://example.com/a/b/c', p)
-        == 's3://path/to/resource')
+@pytest.mark.parametrize("scheme", ["http", "s3", "gs"])
+def test_url_join_up(scheme):
+    """Test that the netloc component is preserved when going .. up in the path."""
+    a1 = url_util.join(f"{scheme}://netloc/a/b.html", "c", resolve_href=True)
+    assert a1 == f"{scheme}://netloc/a/c"
+    b1 = url_util.join(f"{scheme}://netloc/a/b.html", "../c", resolve_href=True)
+    b2 = url_util.join(f"{scheme}://netloc/a/b.html", "..", "c", resolve_href=True)
+    assert b1 == b2 == f"{scheme}://netloc/c"
+    c1 = url_util.join(f"{scheme}://netloc/a/b.html", "../../c", resolve_href=True)
+    c2 = url_util.join(f"{scheme}://netloc/a/b.html", "..", "..", "c", resolve_href=True)
+    assert c1 == c2 == f"{scheme}://netloc/c"
 
-    # - URL components that specify a scheme are always absolute path
-    #   components.  Joining a base URL with these components effectively
-    #   discards the base URL and "resets" the joining logic starting at the
-    #   component in question and using it as the new base URL.
+    d1 = url_util.join(f"{scheme}://netloc/a/b", "c", resolve_href=False)
+    assert d1 == f"{scheme}://netloc/a/b/c"
+    d2 = url_util.join(f"{scheme}://netloc/a/b", "../c", resolve_href=False)
+    d3 = url_util.join(f"{scheme}://netloc/a/b", "..", "c", resolve_href=False)
+    assert d2 == d3 == f"{scheme}://netloc/a/c"
+    e1 = url_util.join(f"{scheme}://netloc/a/b", "../../c", resolve_href=False)
+    e2 = url_util.join(f"{scheme}://netloc/a/b", "..", "..", "c", resolve_href=False)
+    assert e1 == e2 == f"{scheme}://netloc/c"
+    f1 = url_util.join(f"{scheme}://netloc/a/b", "../../../c", resolve_href=False)
+    f2 = url_util.join(f"{scheme}://netloc/a/b", "..", "..", "..", "c", resolve_href=False)
+    assert f1 == f2 == f"{scheme}://netloc/c"
 
-    # For eaxmple:
-    p = 'http://example.com/path/to'
-    # ...is an http:// URL
 
-    join_result = url_util.join(p, 'resource')
-    assert(join_result == 'http://example.com/path/to/resource')
+@pytest.mark.parametrize("scheme", ["http", "https", "ftp", "s3", "gs", "file"])
+def test_url_join_resolve_href(scheme):
+    """test that `resolve_href=True` behaves like a web browser at the base page, and
+    `resolve_href=False` behaves like joining paths in a file system at the base directory."""
+    # these are equivalent because of the trailing /
+    netloc = "" if scheme == "file" else "netloc"
+    a1 = url_util.join(f"{scheme}://{netloc}/my/path/", "other/path", resolve_href=True)
+    a2 = url_util.join(f"{scheme}://{netloc}/my/path/", "other", "path", resolve_href=True)
+    assert a1 == a2 == f"{scheme}://{netloc}/my/path/other/path"
+    b1 = url_util.join(f"{scheme}://{netloc}/my/path", "other/path", resolve_href=False)
+    b2 = url_util.join(f"{scheme}://{netloc}/my/path", "other", "path", resolve_href=False)
+    assert b1 == b2 == f"{scheme}://{netloc}/my/path/other/path"
 
-    # works as if everything before the http:// URL was left out
-    assert(
-        url_util.join(
-            'literally', 'does', 'not', 'matter',
-            p, 'resource')
-        == join_result)
+    # this is like a web browser: relative to /my.
+    c1 = url_util.join(f"{scheme}://{netloc}/my/path", "other/path", resolve_href=True)
+    c2 = url_util.join(f"{scheme}://{netloc}/my/path", "other", "path", resolve_href=True)
+    assert c1 == c2 == f"{scheme}://{netloc}/my/other/path"
 
-    # It's important to keep in mind that this logic applies even if the
-    # component's path is not an absolute path!
 
-    # For eaxmple:
-    p = './d'
-    # ...is *NOT* an absolute path
-    # ...is also *NOT* an absolute path component
+def test_default_download_name():
+    url = "https://example.com:1234/path/to/file.txt;params?abc=def#file=blob.tar"
+    filename = url_util.default_download_filename(url)
+    assert filename == spack.util.path.sanitize_filename(filename)
 
-    u = 'file://./d'
-    # ...is a URL
-    #     The path of this URL is *NOT* an absolute path
-    #     HOWEVER, the URL, itself, *is* an absolute path component
 
-    # (We just need...
-    cwd = os.getcwd()
-    # ...to work out what resource it points to)
+def test_default_download_name_dot_dot():
+    """Avoid that downloaded files get names computed as ., .. or any hidden file."""
+    assert url_util.default_download_filename("https://example.com/.") == "_"
+    assert url_util.default_download_filename("https://example.com/..") == "_."
+    assert url_util.default_download_filename("https://example.com/.abcdef") == "_abcdef"
 
-    # So, even though parse() assumes "file://" URL, the scheme is still
-    # significant in URL path components passed to join(), even if the base
-    # is a file:// URL.
 
-    path_join_result = 'file:///a/b/c/d'
-    assert(url_util.join('/a/b/c', p) == path_join_result)
-    assert(url_util.join('file:///a/b/c', p) == path_join_result)
+def test_parse_link_rel_next():
+    parse = url_util.parse_link_rel_next
+    assert parse(r'</abc>; rel="next"') == "/abc"
+    assert parse(r'</abc>; x=y; rel="next", </def>; x=y; rel="prev"') == "/abc"
+    assert parse(r'</abc>; rel="prev"; x=y, </def>; x=y; rel="next"') == "/def"
 
-    url_join_result = 'file://{CWD}/d'.format(CWD=cwd)
-    assert(url_util.join('/a/b/c', u) == url_join_result)
-    assert(url_util.join('file:///a/b/c', u) == url_join_result)
+    # example from RFC5988
+    assert (
+        parse(
+            r"""</TheBook/chapter2>; title*=UTF-8'de'letztes%20Kapitel; rel="previous","""
+            r"""</TheBook/chapter4>; title*=UTF-8'de'n%c3%a4chstes%20Kapitel; rel="next" """
+        )
+        == "/TheBook/chapter4"
+    )
 
-    # Finally, resolve_href should have no effect for how absolute path
-    # components are handled because local hrefs can not be absolute path
-    # components.
-    args = ['s3://does', 'not', 'matter',
-            'http://example.com',
-            'also', 'does', 'not', 'matter',
-            '/path']
+    assert (
+        parse(r"""<https://example.com/example>; key=";a=b, </c/d>; e=f"; rel="next" """)
+        == "https://example.com/example"
+    )
 
-    expected = 'http://example.com/path'
-    assert(url_util.join(*args, resolve_href=True) == expected)
-    assert(url_util.join(*args, resolve_href=False) == expected)
-
-    # resolve_href only matters for the local path components at the end of the
-    # argument list.
-    args[-1] = '/path/to/page'
-    args.extend(('..', '..', 'resource'))
-
-    assert(url_util.join(*args, resolve_href=True) ==
-           'http://example.com/resource')
-
-    assert(url_util.join(*args, resolve_href=False) ==
-           'http://example.com/path/resource')
+    assert parse("https://example.com/example") is None
+    assert parse("<https://example.com/example; broken=broken") is None
+    assert parse("https://example.com/example; rel=prev") is None
+    assert parse("https://example.com/example; a=b; c=d; g=h") is None

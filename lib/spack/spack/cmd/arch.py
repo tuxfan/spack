@@ -1,44 +1,53 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
-from __future__ import print_function
-
+import argparse
 import collections
 
-import llnl.util.cpu
-import llnl.util.tty.colify as colify
-import llnl.util.tty.color as color
-import spack.architecture as architecture
+import spack.vendor.archspec.cpu
+
+import spack.platforms
+import spack.spec
+from spack.util.tty import colify, color
 
 description = "print architecture information about this machine"
-section = "system"
+section = "config"
 level = "short"
 
 
-def setup_parser(subparser):
+def setup_parser(subparser: argparse.ArgumentParser) -> None:
+    # DEPRECATED: equivalent to --generic --target
     subparser.add_argument(
-        '--known-targets', action='store_true',
-        help='show a list of all known targets and exit'
+        "-g",
+        "--generic-target",
+        action="store_true",
+        help="show the best generic target (deprecated)",
+    )
+    subparser.add_argument(
+        "--known-targets", action="store_true", help="show a list of all known targets and exit"
+    )
+    target_type = subparser.add_mutually_exclusive_group()
+    target_type.add_argument(
+        "--family", action="store_true", help="print generic ISA (x86_64, aarch64, ppc64le, ...)"
+    )
+    target_type.add_argument(
+        "--generic", action="store_true", help="print feature level (x86_64_v3, armv8.4a, ...)"
     )
     parts = subparser.add_mutually_exclusive_group()
-    parts2 = subparser.add_mutually_exclusive_group()
     parts.add_argument(
-        '-p', '--platform', action='store_true', default=False,
-        help='print only the platform')
+        "-p", "--platform", action="store_true", default=False, help="print only the platform"
+    )
     parts.add_argument(
-        '-o', '--operating-system', action='store_true', default=False,
-        help='print only the operating system')
+        "-o",
+        "--operating-system",
+        action="store_true",
+        default=False,
+        help="print only the operating system",
+    )
     parts.add_argument(
-        '-t', '--target', action='store_true', default=False,
-        help='print only the target')
-    parts2.add_argument(
-        '-f', '--frontend', action='store_true', default=False,
-        help='print frontend')
-    parts2.add_argument(
-        '-b', '--backend', action='store_true', default=False,
-        help='print backend')
+        "-t", "--target", action="store_true", default=False, help="print only the target"
+    )
 
 
 def display_targets(targets):
@@ -50,11 +59,11 @@ def display_targets(targets):
     def display_target_group(header, target_group):
         print(header)
         colify.colify(target_group, indent=4)
-        print('')
+        print("")
 
-    generic_architectures = by_vendor.pop('generic', None)
+    generic_architectures = by_vendor.pop("generic", None)
     if generic_architectures:
-        header = color.colorize(r'@*B{Generic architectures (families)}')
+        header = color.colorize(r"@*B{Generic architectures (families)}")
         group = sorted(generic_architectures, key=lambda x: str(x))
         display_target_group(header, group)
 
@@ -64,33 +73,37 @@ def display_targets(targets):
             by_family[str(t.family)].append(t)
 
         for family, group in by_family.items():
-            vendor = color.colorize(r'@*B{' + vendor + r'}')
-            family = color.colorize(r'@*B{' + family + r'}')
-            header = ' - '.join([vendor, family])
+            vendor = color.colorize(r"@*B{" + vendor + r"}")
+            family = color.colorize(r"@*B{" + family + r"}")
+            header = f"{vendor} - {family}"
             group = sorted(group, key=lambda x: len(x.ancestors))
             display_target_group(header, group)
 
 
 def arch(parser, args):
-    if args.known_targets:
-        display_targets(llnl.util.cpu.targets)
+    if args.generic_target:
+        # TODO: add deprecation warning in 0.24
+        print(spack.vendor.archspec.cpu.host().generic)
         return
 
-    if args.frontend:
-        arch = architecture.Arch(architecture.platform(),
-                                 'frontend', 'frontend')
-    elif args.backend:
-        arch = architecture.Arch(architecture.platform(),
-                                 'backend', 'backend')
-    else:
-        arch = architecture.Arch(architecture.platform(),
-                                 'default_os', 'default_target')
+    if args.known_targets:
+        display_targets(spack.vendor.archspec.cpu.TARGETS)
+        return
+
+    host_platform = spack.platforms.host()
+    host_os = host_platform.default_operating_system()
+    host_target = host_platform.default_target()
+    if args.family:
+        host_target = host_target.family
+    elif args.generic:
+        host_target = host_target.generic
+    architecture = spack.spec.ArchSpec((str(host_platform), str(host_os), str(host_target)))
 
     if args.platform:
-        print(arch.platform)
+        print(architecture.platform)
     elif args.operating_system:
-        print(arch.os)
+        print(architecture.os)
     elif args.target:
-        print(arch.target)
+        print(architecture.target)
     else:
-        print(arch)
+        print(architecture)

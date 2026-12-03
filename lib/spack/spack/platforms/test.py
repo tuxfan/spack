@@ -1,31 +1,34 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
+import platform
 
-from spack.architecture import Platform, Target
-from spack.architecture import OperatingSystem
+import spack.vendor.archspec.cpu
+
+import spack.operating_systems
+
+from ._platform import Platform
 
 
 class Test(Platform):
-    priority    = 1000000
-    front_end   = 'x86'
-    back_end    = 'x86_64'
-    default     = 'x86_64'
+    priority = 1000000
 
-    front_os = 'redhat6'
-    back_os = 'debian6'
-    default_os = 'debian6'
+    if platform.system().lower() == "darwin":
+        binary_formats = ["macho"]
 
-    def __init__(self):
-        super(Test, self).__init__('test')
-        self.add_target(self.default, Target(self.default))
-        self.add_target(self.front_end, Target(self.front_end))
+    default_os = "debian6"
+    default = "m1" if platform.machine() == "arm64" else "core2"
 
-        self.add_operating_system(
-            self.default_os, OperatingSystem('debian', 6))
-        self.add_operating_system(
-            self.front_os, OperatingSystem('redhat', 6))
+    def __init__(self, name=None):
+        name = name or "test"
+        super().__init__(name)
+        self.add_operating_system("debian6", spack.operating_systems.OperatingSystem("debian", 6))
+        self.add_operating_system("redhat6", spack.operating_systems.OperatingSystem("redhat", 6))
+
+    def _init_targets(self):
+        targets = ("aarch64", "m1") if platform.machine() == "arm64" else ("x86_64", "core2")
+        for t in targets:
+            self.add_target(t, spack.vendor.archspec.cpu.TARGETS[t])
 
     @classmethod
     def detect(cls):

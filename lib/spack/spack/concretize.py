@@ -1,750 +1,478 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
+"""High-level functions to concretize list of specs"""
 
-"""
-Functions here are used to take abstract specs and make them concrete.
-For example, if a spec asks for a version between 1.8 and 1.9, these
-functions might take will take the most recent 1.9 version of the
-package available.  Or, if the user didn't specify a compiler for a
-spec, then this will assign a compiler to the spec based on defaults
-or user preferences.
+import contextlib
+import importlib
+import sys
+import time
+from collections import Counter
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
-TODO: make this customizable and allow users to configure
-      concretization  policies.
-"""
-from __future__ import print_function
-
-import platform
-import os.path
-import tempfile
-import llnl.util.filesystem as fs
-import llnl.util.tty as tty
-
-from itertools import chain
-from functools_backport import reverse_order
-from contextlib import contextmanager
-
-import llnl.util.lang
-import llnl.util.cpu as cpu
-
-import spack.repo
-import spack.abi
-import spack.spec
 import spack.compilers
-import spack.architecture
+import spack.compilers.config
+import spack.config
+import spack.context
 import spack.error
-import spack.tengine
-from spack.config import config
-from spack.version import ver, Version, VersionList, VersionRange
-from spack.package_prefs import PackagePrefs, spec_externals, is_spec_buildable
+import spack.hash_lookup
+import spack.repo
+import spack.solver.core
+import spack.traverse
+import spack.util.parallel
+from spack.concretize_ui import (
+    DEFAULT_USER_SPEC_GROUP,
+    ConcretizerUI,
+    HeadlessUI,
+    SolveKind,
+    concretization_span,
+    group_span,
+)
+from spack.spec import Spec
+from spack.util import tty
+
+SpecPairInput = Tuple[Spec, Optional[Spec]]
+SpecPair = Tuple[Spec, Spec]
+TestsType = Union[bool, Iterable[str]]
+
+if TYPE_CHECKING:
+    from spack.solver.asp import Solver
+    from spack.solver.reuse import SpecFiltersFactory
 
 
-#: impements rudimentary logic for ABI compatibility
-_abi = llnl.util.lang.Singleton(lambda: spack.abi.ABI())
-
-
-class Concretizer(object):
-    """You can subclass this class to override some of the default
-       concretization strategies, or you can override all of them.
+def _needs_solving(abstract: Spec, concrete: Optional[Spec]) -> bool:
+    """Return whether a spec pair has to go through a solve. A pair that does not is passed
+    through unchanged, and is not reported to a frontend.
     """
-    #: Controls whether we check that compiler versions actually exist
-    #: during concretization. Used for testing and for mirror creation
-    check_for_compiler_existence = None
+    return concrete is None and not abstract.concrete
 
-    def __init__(self, abstract_spec=None):
-        if Concretizer.check_for_compiler_existence is None:
-            Concretizer.check_for_compiler_existence = not config.get(
-                'config:install_missing_compilers', False
-            )
-        self.abstract_spec = abstract_spec
-        self._adjust_target_answer_generator = None
 
-    def _valid_virtuals_and_externals(self, spec):
-        """Returns a list of candidate virtual dep providers and external
-           packages that coiuld be used to concretize a spec.
+def ensure_compilers_in_configuration() -> None:
+    """Write the compilers found on the system to packages.yaml, if none are configured.
 
-           Preferred specs come first in the list.
-        """
-        # First construct a list of concrete candidates to replace spec with.
-        candidates = [spec]
-        pref_key = lambda spec: 0  # no-op pref key
+    A solve sees compilers as externals declared in the configuration, so detection has to run
+    before it, and in the parent process of a parallel concretization: the workers would
+    otherwise write the configuration file at the same time.
+    """
+    _ = spack.compilers.config.all_compilers(spack.config.CONFIG, repo=spack.repo.PATH)
 
-        if spec.virtual:
-            candidates = spack.repo.path.providers_for(spec)
-            if not candidates:
-                raise spack.error.UnsatisfiableProviderSpecError(
-                    candidates[0], spec)
 
-            # Find nearest spec in the DAG (up then down) that has prefs.
-            spec_w_prefs = find_spec(
-                spec, lambda p: PackagePrefs.has_preferred_providers(
-                    p.name, spec.name),
-                spec)  # default to spec itself.
+def _solver(*, factory: Optional["SpecFiltersFactory"] = None) -> "Solver":
+    """Return a solver to concretize with, with the compilers already in the configuration."""
+    from spack.solver.asp import Solver
 
-            # Create a key to sort candidates by the prefs we found
-            pref_key = PackagePrefs(spec_w_prefs.name, 'providers', spec.name)
+    ensure_compilers_in_configuration()
+    return Solver(context=spack.context.default(), specs_factory=factory)
 
-        # For each candidate package, if it has externals, add those
-        # to the usable list.  if it's not buildable, then *only* add
-        # the externals.
-        usable = []
-        for cspec in candidates:
-            if is_spec_buildable(cspec):
-                usable.append(cspec)
 
-            externals = spec_externals(cspec)
-            for ext in externals:
-                if ext.satisfies(spec):
-                    usable.append(ext)
-
-        # If nothing is in the usable list now, it's because we aren't
-        # allowed to build anything.
-        if not usable:
-            raise NoBuildError(spec)
-
-        # Use a sort key to order the results
-        return sorted(usable, key=lambda spec: (
-            not spec.external,                            # prefer externals
-            pref_key(spec),                               # respect prefs
-            spec.name,                                    # group by name
-            reverse_order(spec.versions),                 # latest version
-            spec                                          # natural order
-        ))
-
-    def choose_virtual_or_external(self, spec):
-        """Given a list of candidate virtual and external packages, try to
-           find one that is most ABI compatible.
-        """
-        candidates = self._valid_virtuals_and_externals(spec)
-        if not candidates:
-            return candidates
-
-        # Find the nearest spec in the dag that has a compiler.  We'll
-        # use that spec to calibrate compiler compatibility.
-        abi_exemplar = find_spec(spec, lambda x: x.compiler)
-        if abi_exemplar is None:
-            abi_exemplar = spec.root
-
-        # Sort candidates from most to least compatibility.
-        #   We reverse because True > False.
-        #   Sort is stable, so candidates keep their order.
-        return sorted(candidates,
-                      reverse=True,
-                      key=lambda spec: (
-                          _abi.compatible(spec, abi_exemplar, loose=True),
-                          _abi.compatible(spec, abi_exemplar)))
-
-    def concretize_version(self, spec):
-        """If the spec is already concrete, return.  Otherwise take
-           the preferred version from spackconfig, and default to the package's
-           version if there are no available versions.
-
-           TODO: In many cases we probably want to look for installed
-                 versions of each package and use an installed version
-                 if we can link to it.  The policy implemented here will
-                 tend to rebuild a lot of stuff becasue it will prefer
-                 a compiler in the spec to any compiler already-
-                 installed things were built with.  There is likely
-                 some better policy that finds some middle ground
-                 between these two extremes.
-        """
-        # return if already concrete.
-        if spec.versions.concrete:
-            return False
-
-        # List of versions we could consider, in sorted order
-        pkg_versions = spec.package_class.versions
-        usable = [v for v in pkg_versions
-                  if any(v.satisfies(sv) for sv in spec.versions)]
-
-        yaml_prefs = PackagePrefs(spec.name, 'version')
-
-        # The keys below show the order of precedence of factors used
-        # to select a version when concretizing.  The item with
-        # the "largest" key will be selected.
-        #
-        # NOTE: When COMPARING VERSIONS, the '@develop' version is always
-        #       larger than other versions.  BUT when CONCRETIZING,
-        #       the largest NON-develop version is selected by default.
-        keyfn = lambda v: (
-            # ------- Special direction from the user
-            # Respect order listed in packages.yaml
-            -yaml_prefs(v),
-
-            # The preferred=True flag (packages or packages.yaml or both?)
-            pkg_versions.get(Version(v)).get('preferred', False),
-
-            # ------- Regular case: use latest non-develop version by default.
-            # Avoid @develop version, which would otherwise be the "largest"
-            # in straight version comparisons
-            not v.isdevelop(),
-
-            # Compare the version itself
-            # This includes the logic:
-            #    a) develop > everything (disabled by "not v.isdevelop() above)
-            #    b) numeric > non-numeric
-            #    c) Numeric or string comparison
-            v)
-        usable.sort(key=keyfn, reverse=True)
-
-        if usable:
-            spec.versions = ver([usable[0]])
-        else:
-            # We don't know of any SAFE versions that match the given
-            # spec.  Grab the spec's versions and grab the highest
-            # *non-open* part of the range of versions it specifies.
-            # Someone else can raise an error if this happens,
-            # e.g. when we go to fetch it and don't know how.  But it
-            # *might* work.
-            if not spec.versions or spec.versions == VersionList([':']):
-                raise NoValidVersionError(spec)
-            else:
-                last = spec.versions[-1]
-                if isinstance(last, VersionRange):
-                    if last.end:
-                        spec.versions = ver([last.end])
-                    else:
-                        spec.versions = ver([last.start])
-                else:
-                    spec.versions = ver([last])
-
-        return True   # Things changed
-
-    def concretize_architecture(self, spec):
-        """If the spec is empty provide the defaults of the platform. If the
-        architecture is not a string type, then check if either the platform,
-        target or operating system are concretized. If any of the fields are
-        changed then return True. If everything is concretized (i.e the
-        architecture attribute is a namedtuple of classes) then return False.
-        If the target is a string type, then convert the string into a
-        concretized architecture. If it has no architecture and the root of the
-        DAG has an architecture, then use the root otherwise use the defaults
-        on the platform.
-        """
-        # ensure type safety for the architecture
-        if spec.architecture is None:
-            spec.architecture = spack.spec.ArchSpec()
-
-        if spec.architecture.platform and \
-                (spec.architecture.os and spec.architecture.target):
-            return False
-
-        # Get platform of nearest spec with a platform, including spec
-        # If spec has a platform, easy
-        if spec.architecture.platform:
-            new_plat = spack.architecture.get_platform(
-                spec.architecture.platform)
-        else:
-            # Else if anyone else has a platform, take the closest one
-            # Search up, then down, along build/link deps first
-            # Then any nearest. Algorithm from compilerspec search
-            platform_spec = find_spec(
-                spec, lambda x: x.architecture and x.architecture.platform
-            )
-            if platform_spec:
-                new_plat = spack.architecture.get_platform(
-                    platform_spec.architecture.platform)
-            else:
-                # If no platform anywhere in this spec, grab the default
-                new_plat = spack.architecture.platform()
-
-        # Get nearest spec with relevant platform and an os
-        # Generally, same algorithm as finding platform, except we only
-        # consider specs that have a platform
-        if spec.architecture.os:
-            new_os = spec.architecture.os
-        else:
-            new_os_spec = find_spec(
-                spec, lambda x: (x.architecture and
-                                 x.architecture.platform == str(new_plat) and
-                                 x.architecture.os)
-            )
-            if new_os_spec:
-                new_os = new_os_spec.architecture.os
-            else:
-                new_os = new_plat.operating_system('default_os')
-
-        # Get the nearest spec with relevant platform and a target
-        # Generally, same algorithm as finding os
-        if spec.architecture.target:
-            new_target = spec.architecture.target
-        else:
-            new_target_spec = find_spec(
-                spec, lambda x: (x.architecture and
-                                 x.architecture.platform == str(new_plat) and
-                                 x.architecture.target)
-            )
-            if new_target_spec:
-                new_target = new_target_spec.architecture.target
-            else:
-                # To get default platform, consider package prefs
-                if PackagePrefs.has_preferred_targets(spec.name):
-                    new_target = self.target_from_package_preferences(spec)
-                else:
-                    new_target = new_plat.target('default_target')
-
-        # Construct new architecture, compute whether spec changed
-        arch_spec = (str(new_plat), str(new_os), str(new_target))
-        new_arch = spack.spec.ArchSpec(arch_spec)
-        spec_changed = new_arch != spec.architecture
-        spec.architecture = new_arch
-        return spec_changed
-
-    def target_from_package_preferences(self, spec):
-        """Returns the preferred target from the package preferences if
-        there's any.
-
-        Args:
-            spec: abstract spec to be concretized
-        """
-        target_prefs = PackagePrefs(spec.name, 'target')
-        target_specs = [spack.spec.Spec('target=%s' % tname)
-                        for tname in cpu.targets]
-
-        def tspec_filter(s):
-            # Filter target specs by whether the architecture
-            # family is the current machine type. This ensures
-            # we only consider x86_64 targets when on an
-            # x86_64 machine, etc. This may need to change to
-            # enable setting cross compiling as a default
-            target = cpu.targets[str(s.architecture.target)]
-            arch_family_name = target.family.name
-            return arch_family_name == platform.machine()
-
-        # Sort filtered targets by package prefs
-        target_specs = list(filter(tspec_filter, target_specs))
-        target_specs.sort(key=target_prefs)
-        new_target = target_specs[0].architecture.target
-        return new_target
-
-    def concretize_variants(self, spec):
-        """If the spec already has variants filled in, return.  Otherwise, add
-           the user preferences from packages.yaml or the default variants from
-           the package specification.
-        """
-        changed = False
-        preferred_variants = PackagePrefs.preferred_variants(spec.name)
-        pkg_cls = spec.package_class
-        for name, variant in pkg_cls.variants.items():
-            if name not in spec.variants:
-                changed = True
-                if name in preferred_variants:
-                    spec.variants[name] = preferred_variants.get(name)
-                else:
-                    spec.variants[name] = variant.make_default()
-
-        return changed
-
-    def concretize_compiler(self, spec):
-        """If the spec already has a compiler, we're done.  If not, then take
-           the compiler used for the nearest ancestor with a compiler
-           spec and use that.  If the ancestor's compiler is not
-           concrete, then used the preferred compiler as specified in
-           spackconfig.
-
-           Intuition: Use the spackconfig default if no package that depends on
-           this one has a strict compiler requirement.  Otherwise, try to
-           build with the compiler that will be used by libraries that
-           link to this one, to maximize compatibility.
-        """
-        # Pass on concretizing the compiler if the target or operating system
-        # is not yet determined
-        if not (spec.architecture.os and spec.architecture.target):
-            # We haven't changed, but other changes need to happen before we
-            # continue. `return True` here to force concretization to keep
-            # running.
-            return True
-
-        # Only use a matching compiler if it is of the proper style
-        # Takes advantage of the proper logic already existing in
-        # compiler_for_spec Should think whether this can be more
-        # efficient
-        def _proper_compiler_style(cspec, aspec):
-            return spack.compilers.compilers_for_spec(cspec, arch_spec=aspec)
-
-        if spec.compiler and spec.compiler.concrete:
-            if (self.check_for_compiler_existence and not
-                    _proper_compiler_style(spec.compiler, spec.architecture)):
-                _compiler_concretization_failure(
-                    spec.compiler, spec.architecture)
-            return False
-
-        # Find another spec that has a compiler, or the root if none do
-        other_spec = spec if spec.compiler else find_spec(
-            spec, lambda x: x.compiler, spec.root)
-        other_compiler = other_spec.compiler
-        assert other_spec
-
-        # Check if the compiler is already fully specified
-        if other_compiler and other_compiler.concrete:
-            if (self.check_for_compiler_existence and not
-                    _proper_compiler_style(other_compiler, spec.architecture)):
-                _compiler_concretization_failure(
-                    other_compiler, spec.architecture)
-            spec.compiler = other_compiler
-            return True
-
-        if other_compiler:  # Another node has abstract compiler information
-            compiler_list = spack.compilers.find_specs_by_arch(
-                other_compiler, spec.architecture
-            )
-            if not compiler_list:
-                # We don't have a matching compiler installed
-                if not self.check_for_compiler_existence:
-                    # Concretize compiler spec versions as a package to build
-                    cpkg_spec = spack.compilers.pkg_spec_for_compiler(
-                        other_compiler
-                    )
-                    self.concretize_version(cpkg_spec)
-                    spec.compiler = spack.spec.CompilerSpec(
-                        other_compiler.name, cpkg_spec.versions)
-                    return True
-                else:
-                    # No compiler with a satisfactory spec was found
-                    raise UnavailableCompilerVersionError(other_compiler)
-        else:
-            # We have no hints to go by, grab any compiler
-            compiler_list = spack.compilers.all_compiler_specs()
-            if not compiler_list:
-                # Spack has no compilers.
-                raise spack.compilers.NoCompilersError()
-
-        # By default, prefer later versions of compilers
-        compiler_list = sorted(
-            compiler_list, key=lambda x: (x.name, x.version), reverse=True)
-        ppk = PackagePrefs(other_spec.name, 'compiler')
-        matches = sorted(compiler_list, key=ppk)
-
-        # copy concrete version into other_compiler
-        try:
-            spec.compiler = next(
-                c for c in matches
-                if _proper_compiler_style(c, spec.architecture)).copy()
-        except StopIteration:
-            # No compiler with a satisfactory spec has a suitable arch
-            _compiler_concretization_failure(
-                other_compiler, spec.architecture)
-
-        assert spec.compiler.concrete
-        return True  # things changed.
-
-    def concretize_compiler_flags(self, spec):
-        """
-        The compiler flags are updated to match those of the spec whose
-        compiler is used, defaulting to no compiler flags in the spec.
-        Default specs set at the compiler level will still be added later.
-        """
-        # Pass on concretizing the compiler flags if the target or operating
-        # system is not set.
-        if not (spec.architecture.os and spec.architecture.target):
-            # We haven't changed, but other changes need to happen before we
-            # continue. `return True` here to force concretization to keep
-            # running.
-            return True
-
-        compiler_match = lambda other: (
-            spec.compiler == other.compiler and
-            spec.architecture == other.architecture)
-
-        ret = False
-        for flag in spack.spec.FlagMap.valid_compiler_flags():
-            if flag not in spec.compiler_flags:
-                spec.compiler_flags[flag] = list()
-            try:
-                nearest = next(p for p in spec.traverse(direction='parents')
-                               if (compiler_match(p) and
-                                   (p is not spec) and
-                                   flag in p.compiler_flags))
-                nearest_flags = nearest.compiler_flags.get(flag, [])
-                flags = spec.compiler_flags.get(flag, [])
-                if set(nearest_flags) - set(flags):
-                    spec.compiler_flags[flag] = list(
-                        llnl.util.lang.dedupe(nearest_flags + flags)
-                    )
-                    ret = True
-            except StopIteration:
-                pass
-
-        # Include the compiler flag defaults from the config files
-        # This ensures that spack will detect conflicts that stem from a change
-        # in default compiler flags.
-        try:
-            compiler = spack.compilers.compiler_for_spec(
-                spec.compiler, spec.architecture)
-        except spack.compilers.NoCompilerForSpecError:
-            if self.check_for_compiler_existence:
-                raise
-            return ret
-        for flag in compiler.flags:
-            config_flags = compiler.flags.get(flag, [])
-            flags = spec.compiler_flags.get(flag, [])
-            spec.compiler_flags[flag] = list(
-                llnl.util.lang.dedupe(config_flags + flags)
-            )
-            if set(config_flags) - set(flags):
-                ret = True
-
-        return ret
-
-    def adjust_target(self, spec):
-        """Adjusts the target microarchitecture if the compiler is too old
-        to support the default one.
-
-        Args:
-            spec: spec to be concretized
-
-        Returns:
-            True if spec was modified, False otherwise
-        """
-        # To minimize the impact on performance this function will attempt
-        # to adjust the target only at the very first call. It will just
-        # return False on subsequent calls. The way this is achieved is by
-        # initializing a generator and making this function return the next
-        # answer.
-        def _make_only_one_call(spec):
-            yield self._adjust_target(spec)
-            while True:
-                yield False
-
-        if self._adjust_target_answer_generator is None:
-            self._adjust_target_answer_generator = _make_only_one_call(spec)
-
-        return next(self._adjust_target_answer_generator)
-
-    def _adjust_target(self, spec):
-        """Assumes that the architecture and the compiler have been
-        set already and checks if the current target microarchitecture
-        is the default and can be optimized by the compiler.
-
-        If not, downgrades the microarchitecture until a suitable one
-        is found. If none can be found raise an error.
-
-        Args:
-            spec: spec to be concretized
-
-        Returns:
-            True if any modification happened, False otherwise
-        """
-        import llnl.util.cpu
-
-        # Try to adjust the target only if it is the default
-        # target for this platform
-        current_target = spec.architecture.target
-        current_platform = spack.architecture.get_platform(
-            spec.architecture.platform
-        )
-
-        default_target = current_platform.target('default_target')
-        if PackagePrefs.has_preferred_targets(spec.name):
-            default_target = self.target_from_package_preferences(spec)
-
-        if current_target != default_target or \
-            (self.abstract_spec.architecture is not None and
-             self.abstract_spec.architecture.target is not None):
-            return False
-
-        try:
-            current_target.optimization_flags(spec.compiler)
-        except llnl.util.cpu.UnsupportedMicroarchitecture:
-            microarchitecture = current_target.microarchitecture
-            for ancestor in microarchitecture.ancestors:
-                candidate = None
-                try:
-                    candidate = spack.architecture.Target(ancestor)
-                    candidate.optimization_flags(spec.compiler)
-                except llnl.util.cpu.UnsupportedMicroarchitecture:
-                    continue
-
-                if candidate is not None:
-                    msg = ('{0.name}@{0.version} cannot build optimized '
-                           'binaries for "{1}". Using best target possible: '
-                           '"{2}"')
-                    msg = msg.format(spec.compiler, current_target, candidate)
-                    tty.warn(msg)
-                    spec.architecture.target = candidate
-                    return True
-            else:
-                raise
-
-        return False
-
-
-@contextmanager
-def disable_compiler_existence_check():
-    saved = Concretizer.check_for_compiler_existence
-    Concretizer.check_for_compiler_existence = False
-    yield
-    Concretizer.check_for_compiler_existence = saved
-
-
-@contextmanager
-def enable_compiler_existence_check():
-    saved = Concretizer.check_for_compiler_existence
-    Concretizer.check_for_compiler_existence = True
-    yield
-    Concretizer.check_for_compiler_existence = saved
-
-
-def find_spec(spec, condition, default=None):
-    """Searches the dag from spec in an intelligent order and looks
-       for a spec that matches a condition"""
-    # First search parents, then search children
-    deptype = ('build', 'link')
-    dagiter = chain(
-        spec.traverse(direction='parents',  deptype=deptype, root=False),
-        spec.traverse(direction='children', deptype=deptype, root=False))
-    visited = set()
-    for relative in dagiter:
-        if condition(relative):
-            return relative
-        visited.add(id(relative))
-
-    # Then search all other relatives in the DAG *except* spec
-    for relative in spec.root.traverse(deptypes=all):
-        if relative is spec:
-            continue
-        if id(relative) in visited:
-            continue
-        if condition(relative):
-            return relative
-
-    # Finally search spec itself.
-    if condition(spec):
-        return spec
-
-    return default   # Nothing matched the condition; return default.
-
-
-def _compiler_concretization_failure(compiler_spec, arch):
-    # Distinguish between the case that there are compilers for
-    # the arch but not with the given compiler spec and the case that
-    # there are no compilers for the arch at all
-    if not spack.compilers.compilers_for_arch(arch):
-        available_os_targets = set(
-            (c.operating_system, c.target) for c in
-            spack.compilers.all_compilers())
-        raise NoCompilersForArchError(arch, available_os_targets)
-    else:
-        raise UnavailableCompilerVersionError(compiler_spec, arch)
-
-
-def concretize_specs_together(*abstract_specs):
+def _concretize_specs_together(
+    abstract_specs: Sequence[Spec],
+    *,
+    tests: TestsType = False,
+    factory: Optional["SpecFiltersFactory"] = None,
+) -> List[Spec]:
     """Given a number of specs as input, tries to concretize them together.
 
     Args:
-        *abstract_specs: abstract specs to be concretized, given either
-            as Specs or strings
-
-    Returns:
-        List of concretized specs
+        abstract_specs: abstract specs to be concretized
+        tests: list of package names for which to consider tests dependencies. If True, all nodes
+            will have test dependencies. If False, test dependencies will be disregarded.
+        factory: optional factory to produce a list of specs to be reused
     """
-    def make_concretization_repository(abstract_specs):
-        """Returns the path to a temporary repository created to contain
-        a fake package that depends on all of the abstract specs.
-        """
-        tmpdir = tempfile.mkdtemp()
-        repo_path, _ = spack.repo.create_repo(tmpdir)
-
-        debug_msg = '[CONCRETIZATION]: Creating helper repository in {0}'
-        tty.debug(debug_msg.format(repo_path))
-
-        pkg_dir = os.path.join(repo_path, 'packages', 'concretizationroot')
-        fs.mkdirp(pkg_dir)
-        environment = spack.tengine.make_environment()
-        template = environment.get_template('misc/coconcretization.pyt')
-
-        # Split recursive specs, as it seems the concretizer has issue
-        # respecting conditions on dependents expressed like
-        # depends_on('foo ^bar@1.0'), see issue #11160
-        split_specs = [dep.copy(deps=False)
-                       for spec in abstract_specs
-                       for dep in spec.traverse(root=True)]
-
-        with open(os.path.join(pkg_dir, 'package.py'), 'w') as f:
-            f.write(template.render(specs=[str(s) for s in split_specs]))
-
-        return spack.repo.Repo(repo_path)
-
-    abstract_specs = [spack.spec.Spec(s) for s in abstract_specs]
-    concretization_repository = make_concretization_repository(abstract_specs)
-
-    with spack.repo.additional_repository(concretization_repository):
-        # Spec from a helper package that depends on all the abstract_specs
-        concretization_root = spack.spec.Spec('concretizationroot')
-        concretization_root.concretize()
-        # Retrieve the direct dependencies
-        concrete_specs = [
-            concretization_root[spec.name].copy() for spec in abstract_specs
-        ]
-
-    return concrete_specs
+    result = _solver(factory=factory).solve(abstract_specs, tests=tests)
+    return [s.copy() for s in result.specs]
 
 
-class NoCompilersForArchError(spack.error.SpackError):
-    def __init__(self, arch, available_os_targets):
-        err_msg = ("No compilers found"
-                   " for operating system %s and target %s."
-                   "\nIf previous installations have succeeded, the"
-                   " operating system may have been updated." %
-                   (arch.os, arch.target))
+def _concretize_together(
+    spec_list: Sequence[SpecPairInput],
+    *,
+    tests: TestsType = False,
+    factory: Optional["SpecFiltersFactory"] = None,
+    ui: ConcretizerUI,
+) -> List[SpecPair]:
+    """Given a number of specs as input, tries to concretize them together.
 
-        available_os_target_strs = list()
-        for operating_system, t in available_os_targets:
-            os_target_str = "%s-%s" % (operating_system, t) if t \
-                else operating_system
-            available_os_target_strs.append(os_target_str)
-        err_msg += (
-            "\nCompilers are defined for the following"
-            " operating systems and targets:\n\t" +
-            "\n\t".join(available_os_target_strs))
+    Args:
+        spec_list: list of tuples to concretize. First entry is abstract spec, second entry is
+            already concrete spec or None if not yet concretized
+        tests: list of package names for which to consider tests dependencies. If True, all nodes
+            will have test dependencies. If False, test dependencies will be disregarded.
+        factory: optional factory to produce a list of specs to be reused
+        ui: frontend to report progress to. The group these specs belong to is assumed to be
+            opened by the caller.
+    """
+    to_concretize = [concrete if concrete else abstract for abstract, concrete in spec_list]
 
-        super(NoCompilersForArchError, self).__init__(
-            err_msg, "Run 'spack compiler find' to add compilers.")
+    start = time.monotonic()
+    concrete_specs = _concretize_specs_together(to_concretize, tests=tests, factory=factory)
+    duration = time.monotonic() - start
+
+    # A single solve produced all the specs, so they all report the duration of that solve
+    result, count = [], 0
+    for (abstract, previous), concrete in zip(spec_list, concrete_specs):
+        result.append((abstract, concrete))
+        if not _needs_solving(abstract, previous):
+            continue
+        count += 1
+        ui.on_spec_concretized(abstract, concrete=concrete, count=count, duration=duration)
+
+    return result
 
 
-class UnavailableCompilerVersionError(spack.error.SpackError):
-    """Raised when there is no available compiler that satisfies a
-       compiler spec."""
+def _concretize_together_when_possible(
+    spec_list: Sequence[SpecPairInput],
+    *,
+    tests: TestsType = False,
+    factory: Optional["SpecFiltersFactory"] = None,
+    ui: ConcretizerUI,
+) -> List[SpecPair]:
+    """Given a number of specs as input, tries to concretize them together to the extent possible.
 
-    def __init__(self, compiler_spec, arch=None):
-        err_msg = "No compilers with spec {0} found".format(compiler_spec)
-        if arch:
-            err_msg += " for operating system {0} and target {1}.".format(
-                arch.os, arch.target
+    See documentation for ``unify: when_possible`` concretization for the precise definition of
+    "to the extent possible".
+
+    Args:
+        spec_list: list of tuples to concretize. First entry is abstract spec, second entry is
+            already concrete spec or None if not yet concretized
+        tests: list of package names for which to consider tests dependencies. If True, all nodes
+            will have test dependencies. If False, test dependencies will be disregarded.
+        factory: optional factory to produce a list of specs to be reused
+        ui: frontend to report progress to.
+    """
+
+    to_concretize = [concrete if concrete else abstract for abstract, concrete in spec_list]
+    old_concrete_to_abstract = {
+        concrete: abstract for (abstract, concrete) in spec_list if concrete
+    }
+    to_report = {
+        abstract for abstract, concrete in spec_list if _needs_solving(abstract, concrete)
+    }
+
+    result_by_user_spec: Dict[Spec, Spec] = {}
+    j = 0
+    start = time.monotonic()
+    for result in _solver(factory=factory).solve_in_rounds(to_concretize, tests=tests):
+        now = time.monotonic()
+        duration = now - start
+        for abstract, concrete in result.specs_by_input.items():
+            if abstract not in to_report:
+                continue
+            j += 1
+            ui.on_spec_concretized(abstract, concrete=concrete, count=j, duration=duration)
+        result_by_user_spec.update(result.specs_by_input)
+        start = now
+
+    # If the "abstract" spec is a concrete spec from the previous concretization
+    # translate it back to an abstract spec. Otherwise, keep the abstract spec
+    return [
+        (old_concrete_to_abstract.get(abstract, abstract), concrete)
+        for abstract, concrete in sorted(result_by_user_spec.items())
+    ]
+
+
+def _concretize_separately(
+    spec_list: Sequence[SpecPairInput],
+    *,
+    tests: TestsType = False,
+    factory: Optional["SpecFiltersFactory"] = None,
+    ui: ConcretizerUI,
+    processes: int,
+) -> List[SpecPair]:
+    """Concretizes the input specs separately from each other.
+
+    Args:
+        spec_list: list of tuples to concretize. First entry is abstract spec, second entry is
+            already concrete spec or None if not yet concretized
+        tests: list of package names for which to consider tests dependencies. If True, all nodes
+            will have test dependencies. If False, test dependencies will be disregarded.
+        factory: optional factory to produce a list of specs to be reused
+        ui: frontend to report progress to.
+        processes: size of the process pool
+    """
+    from spack.bootstrap import (
+        ensure_bootstrap_configuration,
+        ensure_clingo_importable_or_raise,
+        ensure_winsdk_external_or_raise,
+    )
+
+    to_concretize = [abstract for abstract, concrete in spec_list if not concrete]
+    args = [
+        (i, str(abstract), tests, factory)
+        for i, abstract in enumerate(to_concretize)
+        if not abstract.concrete
+    ]
+    ret = [(i, abstract) for i, abstract in enumerate(to_concretize) if abstract.concrete]
+    try:
+        # Ensure we don't try to bootstrap clingo in parallel
+        importlib.import_module("clingo")
+    except ImportError:
+        with ensure_bootstrap_configuration():
+            ensure_clingo_importable_or_raise()
+
+    # ensure we don't try to detect winsdk in parallel
+    if sys.platform == "win32":
+        ensure_winsdk_external_or_raise()
+
+    # Ensure all the indexes have been built or updated, since
+    # otherwise the processes in the pool may timeout on waiting
+    # for a write lock. We do this indirectly by retrieving the
+    # provider index, which should in turn trigger the update of
+    # all the indexes if there's any need for that.
+    _ = spack.repo.PATH.provider_index
+
+    ensure_compilers_in_configuration()
+
+    # Solve the environment in parallel on Linux. imap_unordered falls back to a serial map when
+    # parallelism is disabled (e.g. Windows), and when there is at most one spec to solve
+    for j, (i, concrete, duration) in enumerate(
+        spack.util.parallel.imap_unordered(
+            _concretize_task,
+            args,
+            processes=processes,
+            debug=tty.is_debug(),
+            maxtaskperchild=1,
+            serialize_env=True,
+        ),
+        start=1,
+    ):
+        ret.append((i, concrete))
+        ui.on_spec_concretized(to_concretize[i], concrete=concrete, count=j, duration=duration)
+
+    # Add specs in original order, then combine the ones passed in as abstract with the ones
+    # passed in as pairs
+    ret.sort(key=lambda x: x[0])
+
+    return [(abstract, concrete) for abstract, (_, concrete) in zip(to_concretize, ret)] + [
+        (abstract, concrete) for abstract, concrete in spec_list if concrete
+    ]
+
+
+def _concretize_task(
+    packed_arguments: Tuple[int, str, TestsType, Optional["SpecFiltersFactory"]],
+) -> Tuple[int, Spec, float]:
+    index, spec_str, tests, factory = packed_arguments
+    with tty.SuppressOutput(msg_enabled=False):
+        start = time.time()
+        spec = concretize_one(Spec(spec_str), tests=tests, factory=factory)
+        return index, spec, time.time() - start
+
+
+def concretize_one(
+    spec: Union[str, Spec],
+    *,
+    tests: TestsType = False,
+    factory: Optional["SpecFiltersFactory"] = None,
+    ui: Optional[ConcretizerUI] = None,
+) -> Spec:
+    """Return a concretized copy of the given spec.
+
+    Args:
+        tests: if False disregard test dependencies, if a list of names activate them for
+            the packages in the list, if True activate test dependencies for all packages.
+        factory: optional factory to produce a list of specs to be reused
+        ui: frontend to report the solve to. Defaults to a headless frontend.
+    """
+    ui = ui or HeadlessUI()
+    with concretization_span(ui):
+        return _concretize_one(spec, tests=tests, factory=factory, ui=ui)
+
+
+def _concretize_one(
+    spec: Union[str, Spec],
+    *,
+    tests: TestsType = False,
+    factory: Optional["SpecFiltersFactory"] = None,
+    ui: ConcretizerUI,
+) -> Spec:
+    """Concretize a single spec, as a group of one, inside a concretization that started."""
+    if isinstance(spec, str):
+        spec = Spec(spec)
+    spec = spack.hash_lookup.lookup_hash(spec)
+
+    # A single spec takes a single solve, whatever "concretizer:unify" prescribes
+    with group_span(
+        ui,
+        group=DEFAULT_USER_SPEC_GROUP,
+        kind=SolveKind.TOGETHER,
+        total=0 if spec.concrete else 1,
+        processes=1,
+    ):
+        if spec.concrete:
+            return spec.copy()
+
+        start = time.monotonic()
+        concrete = _solve_one(spec, tests=tests, factory=factory)
+        ui.on_spec_concretized(spec, concrete=concrete, count=1, duration=time.monotonic() - start)
+        return concrete
+
+
+def _solve_one(spec: Spec, *, tests: TestsType, factory: Optional["SpecFiltersFactory"]) -> Spec:
+    """Run the single solve that concretizes ``spec``, and pick its answer."""
+    for node in spec.traverse():
+        if not node.name:
+            raise spack.error.SpecError(
+                f"Spec {node} has no name; cannot concretize an anonymous spec"
             )
 
-        super(UnavailableCompilerVersionError, self).__init__(
-            err_msg, "Run 'spack compiler find' to add compilers.")
+    result = _solver(factory=factory).solve([spec], tests=tests)
+
+    # take the best answer
+    opt, i, answer = min(result.answers)
+    name = spec.name
+    # TODO: Consolidate this code with similar code in solve.py
+    if spack.repo.PATH.is_virtual(spec.name):
+        providers = [s.name for s in answer.values() if s.package.provides(name)]
+        name = providers[0]
+
+    node = spack.solver.core.min_dupe_node(pkg=name)
+    assert node in answer, (
+        f"cannot find {name} in the list of specs {','.join([n.pkg for n in answer.keys()])}"
+    )
+
+    concretized = answer[node]
+    return concretized
 
 
-class NoValidVersionError(spack.error.SpackError):
-    """Raised when there is no way to have a concrete version for a
-       particular spec."""
+def solve_kind(unify: Any) -> SolveKind:
+    """Return the kind of solve that a ``concretizer:unify`` value prescribes.
 
-    def __init__(self, spec):
-        super(NoValidVersionError, self).__init__(
-            "There are no valid versions for %s that match '%s'"
-            % (spec.name, spec.versions))
-
-
-class InsufficientArchitectureInfoError(spack.error.SpackError):
-
-    """Raised when details on architecture cannot be collected from the
-       system"""
-
-    def __init__(self, spec, archs):
-        super(InsufficientArchitectureInfoError, self).__init__(
-            "Cannot determine necessary architecture information for '%s': %s"
-            % (spec.name, str(archs)))
+    Raises:
+        spack.error.ConfigError: if ``unify`` is not a value the schema allows
+    """
+    if unify == "when_possible":
+        return SolveKind.WHEN_POSSIBLE
+    if unify not in (True, False):
+        raise spack.error.ConfigError(f"concretization strategy not implemented [{unify}]")
+    return SolveKind.TOGETHER if unify else SolveKind.SEPARATELY
 
 
-class NoBuildError(spack.error.SpackError):
-    """Raised when a package is configured with the buildable option False, but
-       no satisfactory external versions can be found"""
+def _reported_total(spec_list: Sequence[SpecPairInput]) -> int:
+    """Return how many specs a group concretizing ``spec_list`` reports as concretized, which is
+    the ``total`` a frontend counts against. Only the specs that go through a solve are reported,
+    whatever the strategy.
+    """
+    return sum(1 for abstract, concrete in spec_list if _needs_solving(abstract, concrete))
 
-    def __init__(self, spec):
-        msg = ("The spec\n    '%s'\n    is configured as not buildable, "
-               "and no matching external installs were found")
-        super(NoBuildError, self).__init__(msg % spec)
+
+def _processes_for(kind: SolveKind, total: int) -> int:
+    """Return the size of the process pool that concretizing ``total`` specs as ``kind``
+    prescribes uses. Only solving separately runs more than one process.
+    """
+    if kind is not SolveKind.SEPARATELY or not total:
+        return 1
+    if not spack.util.parallel.ENABLE_PARALLELISM:
+        return 1
+    return min(total, spack.config.determine_number_of_jobs(parallel=True))
+
+
+@contextlib.contextmanager
+def solve_group(
+    ui: ConcretizerUI, *, group: str, kind: SolveKind, spec_list: Sequence[SpecPairInput]
+) -> Iterator[int]:
+    """Open the group that concretizes ``spec_list`` as ``kind`` prescribes, and yield the size
+    of the process pool it announced, so that the pool that runs is the one a frontend was told
+    about. A group whose specs need no solve announces a total of zero, and a frontend sees it
+    open and close with nothing in between.
+    """
+    total = _reported_total(spec_list)
+    processes = _processes_for(kind, total)
+    with group_span(ui, group=group, kind=kind, total=total, processes=processes):
+        yield processes
+
+
+def concretize_spec_pairs(
+    to_concretize: List[SpecPairInput],
+    *,
+    tests: TestsType = False,
+    ui: Optional[ConcretizerUI] = None,
+) -> List[Spec]:
+    """Concretize the abstract specs of a list of (abstract, concrete) pairs.
+
+    Any abstract spec with a concrete spec associated with it concretizes to that spec. Any
+    abstract spec with ``None`` for its concrete spec is newly concretized. Respects the
+    unification rules from configuration.
+
+    Args:
+        to_concretize: list of tuples to concretize. First entry is abstract spec, second entry
+            is an already concrete spec, or None if not yet concretized
+        tests: list of package names for which to consider tests dependencies. If True, all nodes
+            will have test dependencies. If False, test dependencies will be disregarded.
+        ui: frontend to report progress to. Defaults to a headless frontend.
+    """
+    ui = ui or HeadlessUI()
+    with concretization_span(ui):
+        return _dispatch_concretization(to_concretize, tests=tests, ui=ui)
+
+
+def _dispatch_concretization(
+    to_concretize: List[SpecPairInput], *, tests: TestsType, ui: ConcretizerUI
+) -> List[Spec]:
+    kind = solve_kind(spack.config.CONFIG.get("concretizer:unify", False))
+
+    # Special case for concretizing a single spec
+    if len(to_concretize) == 1:
+        abstract, concrete = to_concretize[0]
+        if concrete is None:
+            return [_concretize_one(abstract, tests=tests, ui=ui)]
+        # Nothing to solve, so the group reports a total of zero
+        with group_span(ui, group=DEFAULT_USER_SPEC_GROUP, kind=kind, total=0, processes=1):
+            return [concrete]
+
+    # Special case if every spec is either concrete or has an abstract hash
+    if all(
+        concrete or abstract.concrete or abstract.abstract_hash
+        for abstract, concrete in to_concretize
+    ):
+        # No spec is solved, so the group reports a total of zero
+        with group_span(ui, group=DEFAULT_USER_SPEC_GROUP, kind=kind, total=0, processes=1):
+            # Get all the concrete specs
+            ret = [
+                concrete
+                or (abstract if abstract.concrete else spack.hash_lookup.lookup_hash(abstract))
+                for abstract, concrete in to_concretize
+            ]
+
+            # If unify: true, check that specs don't conflict
+            # Since all concrete, "when_possible" is not relevant
+            if kind is SolveKind.TOGETHER:
+                runtimes = spack.repo.PATH.packages_with_tags("runtime")
+                specs_per_name = Counter(
+                    spec.name
+                    for spec in spack.traverse.traverse_nodes(
+                        ret, deptype=("link", "run"), key=spack.traverse.by_dag_hash
+                    )
+                    if spec.name not in runtimes  # runtimes are allowed multiple times
+                )
+
+                conflicts = sorted(name for name, count in specs_per_name.items() if count > 1)
+                if conflicts:
+                    raise spack.error.SpecError(
+                        "Specs conflict and `concretizer:unify` is configured true.",
+                        f"    specs depend on multiple versions of {', '.join(conflicts)}",
+                    )
+            return ret
+
+    # Standard case
+    with solve_group(
+        ui, group=DEFAULT_USER_SPEC_GROUP, kind=kind, spec_list=to_concretize
+    ) as processes:
+        if kind is SolveKind.TOGETHER:
+            concretized = _concretize_together(to_concretize, tests=tests, ui=ui)
+        elif kind is SolveKind.WHEN_POSSIBLE:
+            concretized = _concretize_together_when_possible(to_concretize, tests=tests, ui=ui)
+        else:
+            concretized = _concretize_separately(
+                to_concretize, tests=tests, ui=ui, processes=processes
+            )
+        return [concrete for _, concrete in concretized]

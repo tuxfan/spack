@@ -1,663 +1,857 @@
-.. Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-   Spack Project Developers. See the top-level COPYRIGHT file for details.
+..
+   Copyright Spack Project Developers. See COPYRIGHT file for details.
 
    SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
-.. _modules:
+.. meta::
+   :description lang=en:
+      Learn how to configure and customize module file generation in Spack for Environment Modules and Lmod.
 
-=======
-Modules
-=======
+.. index::
+   single: module file; generating
+   single: modules.yaml; reference
+   single: module file; Lmod
+   single: module file; TCL
+   single: environment modules
+   :name: modules
 
-The use of module systems to manage user environment in a controlled way
-is a common practice at HPC centers that is often embraced also by individual
-programmers on their development machines. To support this common practice
-Spack integrates with `Environment Modules
-<http://modules.sourceforge.net/>`_  and  `LMod
-<http://lmod.readthedocs.io/en/latest/>`_ by
-providing post-install hooks that generate module files and commands to manipulate them.
+Modules (modules.yaml)
+======================
 
-.. note::
+The use of module systems to manage user environments in a controlled way is a common practice at HPC centers that is sometimes embraced also by individual programmers on their development machines.
+To support this common practice Spack integrates with `Environment Modules <http://modules.sourceforge.net/>`_ and `Lmod <http://lmod.readthedocs.io/en/latest/>`_ by generating module files for the packages it installs and by providing commands to manipulate them.
 
-   If your machine does not already have a module system installed,
-   we advise you to use either Environment Modules or LMod. See :ref:`InstallEnvironmentModules`
-   for more details.
+Modules are one of the several ways you can use installed packages, along with :ref:`spack load <spack-load>` and :ref:`environments <environments>`.
 
-.. _shell-support:
+Quick start
+-----------
 
-----------------------------
-Using module files via Spack
-----------------------------
+Spack can generate both Tcl and Lua module files, either when packages are installed or at user's request through a command.
 
-If you have installed a supported module system either manually or through
-``spack bootstrap``, you should be able to run either ``module avail`` or
-``use -l spack`` to see what module files have been installed.  Here is
-sample output of those programs, showing lots of installed packages:
+If you're using the default configuration values, you can start by generating Tcl module files for all currently installed packages:
+
+.. code-block:: console
+
+   $ spack module tcl refresh
+
+To generate Lua module files simply use the ``spack module lmod`` command instead of ``spack module tcl``.
+
+Once module files are in place, add the Tcl module directory generated above to your module path:
+
+.. code-block:: console
+
+   $ module use $SPACK_ROOT/share/spack/modules/$(spack arch)
+
+You can now browse and load the available modules:
 
 .. code-block:: console
 
    $ module avail
 
-   --------------------------------------------------------------- ~/spack/share/spack/modules/linux-ubuntu14-x86_64 ---------------------------------------------------------------
-   autoconf-2.69-gcc-4.8-qextxkq       hwloc-1.11.6-gcc-6.3.0-akcisez             m4-1.4.18-gcc-4.8-ev2znoc                   openblas-0.2.19-gcc-6.3.0-dhkmed6        py-setuptools-34.2.0-gcc-6.3.0-fadur4s
-   automake-1.15-gcc-4.8-maqvukj       isl-0.18-gcc-4.8-afi6taq                   m4-1.4.18-gcc-6.3.0-uppywnz                 openmpi-2.1.0-gcc-6.3.0-go2s4z5          py-six-1.10.0-gcc-6.3.0-p4dhkaw
-   binutils-2.28-gcc-4.8-5s7c6rs       libiconv-1.15-gcc-4.8-at46wg3              mawk-1.3.4-gcc-4.8-acjez57                  openssl-1.0.2k-gcc-4.8-dkls5tk           python-2.7.13-gcc-6.3.0-tyehea7
-   bison-3.0.4-gcc-4.8-ek4luo5         libpciaccess-0.13.4-gcc-6.3.0-gmufnvh      mawk-1.3.4-gcc-6.3.0-ostdoms                openssl-1.0.2k-gcc-6.3.0-gxgr5or         readline-7.0-gcc-4.8-xhufqhn
-   bzip2-1.0.6-gcc-4.8-iffrxzn         libsigsegv-2.11-gcc-4.8-pp2cvte            mpc-1.0.3-gcc-4.8-g5mztc5                   pcre-8.40-gcc-4.8-r5pbrxb                readline-7.0-gcc-6.3.0-zzcyicg
-   bzip2-1.0.6-gcc-6.3.0-bequudr       libsigsegv-2.11-gcc-6.3.0-7enifnh          mpfr-3.1.5-gcc-4.8-o7xm7az                  perl-5.24.1-gcc-4.8-dg5j65u              sqlite-3.8.5-gcc-6.3.0-6zoruzj
-   cmake-3.7.2-gcc-6.3.0-fowuuby       libtool-2.4.6-gcc-4.8-7a523za              mpich-3.2-gcc-6.3.0-dmvd3aw                 perl-5.24.1-gcc-6.3.0-6uzkpt6            tar-1.29-gcc-4.8-wse2ass
-   curl-7.53.1-gcc-4.8-3fz46n6         libtool-2.4.6-gcc-6.3.0-n7zmbzt            ncurses-6.0-gcc-4.8-dcpe7ia                 pkg-config-0.29.2-gcc-4.8-ib33t75        tcl-8.6.6-gcc-4.8-tfxzqbr
-   expat-2.2.0-gcc-4.8-mrv6bd4         libxml2-2.9.4-gcc-4.8-ryzxnsu              ncurses-6.0-gcc-6.3.0-ucbhcdy               pkg-config-0.29.2-gcc-6.3.0-jpgubk3      util-macros-1.19.1-gcc-6.3.0-xorz2x2
-   flex-2.6.3-gcc-4.8-yf345oo          libxml2-2.9.4-gcc-6.3.0-rltzsdh            netlib-lapack-3.6.1-gcc-6.3.0-js33dog       py-appdirs-1.4.0-gcc-6.3.0-jxawmw7       xz-5.2.3-gcc-4.8-mew4log
-   gcc-6.3.0-gcc-4.8-24puqve           lmod-7.4.1-gcc-4.8-je4srhr                 netlib-scalapack-2.0.2-gcc-6.3.0-5aidk4l    py-numpy-1.12.0-gcc-6.3.0-oemmoeu        xz-5.2.3-gcc-6.3.0-3vqeuvb
-   gettext-0.19.8.1-gcc-4.8-yymghlh    lua-5.3.4-gcc-4.8-im75yaz                  netlib-scalapack-2.0.2-gcc-6.3.0-hjsemcn    py-packaging-16.8-gcc-6.3.0-i2n3dtl      zip-3.0-gcc-4.8-rwar22d
-   gmp-6.1.2-gcc-4.8-5ub2wu5           lua-luafilesystem-1_6_3-gcc-4.8-wkey3nl    netlib-scalapack-2.0.2-gcc-6.3.0-jva724b    py-pyparsing-2.1.10-gcc-6.3.0-tbo6gmw    zlib-1.2.11-gcc-4.8-pgxsxv7
-   help2man-1.47.4-gcc-4.8-kcnqmau     lua-luaposix-33.4.0-gcc-4.8-mdod2ry        netlib-scalapack-2.0.2-gcc-6.3.0-rgqfr6d    py-scipy-0.19.0-gcc-6.3.0-kr7nat4        zlib-1.2.11-gcc-6.3.0-7cqp6cj
+   ------------------------------------------------------------ <spack-root>/share/spack/modules/linux-ubuntu24.04-skylake ------------------------------------------------------------
+   bison/3.8.2-gcc-13.3.0-hs4pc4c                        flex/2.6.3-gcc-13.3.0-jz6pfzf            libevent/2.1.12-gcc-13.3.0-5k3sh64    openmpi/5.0.10-gcc-13.3.0-fjv7c7n
+   ca-certificates-mozilla/2026-03-19-none-none-som6bt4  gcc-runtime/13.3.0-none-none-5opaxqi     libpciaccess/0.17-gcc-13.3.0-rcke4u2  openssh/10.3p1-gcc-13.3.0-bwrgshz
+   cmake/3.31.11-gcc-13.3.0-g2bzgpi                      gromacs/2026.1-gcc-13.3.0-lyxhacq        libxcrypt/4.5.2-gcc-13.3.0-2snor6m    openssl/3.6.1-gcc-13.3.0-fhuz67z
+   compiler-wrapper/1.1.0-none-none-zr6dbk4              hwloc/2.13.0-gcc-13.3.0-a4elwgb          nghttp2/1.67.1-gcc-13.3.0-oofdxin     pmix/6.1.0-gcc-13.3.0-gwijn2q
+   curl/8.20.0-gcc-13.3.0-jdcsqbb                        krb5/1.22.2-gcc-13.3.0-cg4l6qb           numactl/2.0.19-gcc-13.3.0-p7sk7en     prrte/4.1.0-gcc-13.3.0-wrgywxy
+   fftw/3.3.11-gcc-13.3.0-addcjv5                        libedit/3.1-20251016-gcc-13.3.0-fv2f7sz  openblas/0.3.33-gcc-13.3.0-ew5pzcz    util-macros/1.20.2-none-none-l3eawtn
 
-The names should look familiar, as they resemble the output from ``spack find``.
-You *can* use the modules here directly.  For example, you could type either of these commands
-to load the ``cmake`` module:
+   $ module load openmpi/5.0.10-gcc-13.3.0-fjv7c7n
 
-.. code-block:: console
+The default module names encode the package version, compiler, and a short hash to distinguish builds with different configurations.
+Of course, it's possible to customize the naming scheme to match your site's conventions, as the following sections will show.
 
-   $ use cmake-3.7.2-gcc-6.3.0-fowuuby
-
-.. code-block:: console
-
-   $ module load cmake-3.7.2-gcc-6.3.0-fowuuby
-
-Neither of these is particularly pretty, easy to remember, or
-easy to type. Luckily, Spack has its own interface for using modules.
-
-^^^^^^^^^^^^^
-Shell support
-^^^^^^^^^^^^^
-
-To enable additional Spack commands for loading and unloading module files,
-and to add the correct path to ``MODULEPATH``,  you need to source the appropriate
-setup file in the ``$SPACK_ROOT/share/spack`` directory. This will activate shell
-support for the commands that need it. For ``bash``, ``ksh`` or ``zsh`` users:
-
-.. code-block:: console
-
-   $ . ${SPACK_ROOT}/share/spack/setup-env.sh
-
-For ``csh`` and ``tcsh`` instead:
-
-.. code-block:: console
-
-   $ set SPACK_ROOT ...
-   $ source $SPACK_ROOT/share/spack/setup-env.csh
-
-Note that in the latter case it is necessary to explicitly set ``SPACK_ROOT``
-before sourcing the setup file (you will get a meaningful error message
-if you don't).
-
-When ``bash`` and ``ksh`` users update their environment with ``setup-env.sh``, it will check for spack-installed environment modules and add the ``module`` command to their environment; This only occurs if the module command is not already available. You can install ``environment-modules`` with ``spack bootstrap`` as described in :ref:`InstallEnvironmentModules`.
-
-Finally, if you want to have Spack's shell support available on the command line at
-any login you can put this source line in one of the files that are sourced
-at startup (like ``.profile``, ``.bashrc`` or ``.cshrc``). Be aware though
-that the startup time may be slightly increased because of that.
-
-
-.. _cmd-spack-load:
-
-^^^^^^^^^^^^^^^^^^^^^^^
-``spack load / unload``
-^^^^^^^^^^^^^^^^^^^^^^^
-
-Once you have shell support enabled you can use the same spec syntax
-you're used to and you can use the same shortened names you use
-everywhere else in Spack.
-
-For example this will add the ``mpich`` package built with ``gcc`` to your path:
-
-.. code-block:: console
-
-   $ spack install mpich %gcc@4.4.7
-
-   # ... wait for install ...
-
-   $ spack load mpich %gcc@4.4.7    # modules
-   $ which mpicc
-   ~/spack/opt/linux-debian7-x86_64/gcc@4.4.7/mpich@3.0.4/bin/mpicc
-
-These commands will add appropriate directories to your ``PATH``,
-``MANPATH``, ``CPATH``, and ``LD_LIBRARY_PATH``.  When you no longer
-want to use a package, you can type unload or unuse similarly:
-
-.. code-block:: console
-
-   $ spack unload mpich %gcc@4.4.7  # modules
-
-.. note::
-
-   The ``load`` and ``unload`` subcommands are
-   only available if you have enabled Spack's shell support *and* you
-   have environment-modules installed on your machine.
-
-^^^^^^^^^^^^^^^^^^^^^^
-Ambiguous module names
-^^^^^^^^^^^^^^^^^^^^^^
-
-If a spec used with load/unload or use/unuse is ambiguous (i.e. more
-than one installed package matches it), then Spack will warn you:
-
-.. code-block:: console
-
-   $ spack load libelf
-   ==> Error: Multiple matches for spec libelf.  Choose one:
-   libelf@0.8.13%gcc@4.4.7 arch=linux-debian7-x86_64
-   libelf@0.8.13%intel@15.0.0 arch=linux-debian7-x86_64
-
-You can either type the ``spack load`` command again with a fully
-qualified argument, or you can add just enough extra constraints to
-identify one package.  For example, above, the key differentiator is
-that one ``libelf`` is built with the Intel compiler, while the other
-used ``gcc``.  You could therefore just type:
-
-.. code-block:: console
-
-   $ spack load libelf %intel
-
-To identify just the one built with the Intel compiler.
-
-.. _extensions:
-
-.. _cmd-spack-module-loads:
-
-^^^^^^^^^^^^^^^^^^^^^^^^^^
-``spack module tcl loads``
-^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-In some cases, it is desirable to load not just a module, but also all
-the modules it depends on.  This is not required for most modules
-because Spack builds binaries with RPATH support.  However, not all
-packages use RPATH to find their dependencies: this can be true in
-particular for Python extensions, which are currently *not* built with
-RPATH.
-
-Scripts to load modules recursively may be made with the command:
-
-.. code-block:: console
-
-    $ spack module tcl loads --dependencies <spec>
-
-An equivalent alternative using `process substitution <http://tldp.org/LDP/abs/html/process-sub.html>`_ is:
-
-.. code-block :: console
-
-    $ source <( spack module tcl loads --dependencies <spec> )
-
-
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-Module Commands for Shell Scripts
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Although Spack is flexible, the ``module`` command is much faster.
-This could become an issue when emitting a series of ``spack load``
-commands inside a shell script.  By adding the ``--dependencies`` flag,
-``spack module tcl loads`` may also be used to generate code that can be
-cut-and-pasted into a shell script.  For example:
-
-.. code-block:: console
-
-    $ spack module tcl loads --dependencies py-numpy git
-    # bzip2@1.0.6%gcc@4.9.3=linux-x86_64
-    module load bzip2-1.0.6-gcc-4.9.3-ktnrhkrmbbtlvnagfatrarzjojmkvzsx
-    # ncurses@6.0%gcc@4.9.3=linux-x86_64
-    module load ncurses-6.0-gcc-4.9.3-kaazyneh3bjkfnalunchyqtygoe2mncv
-    # zlib@1.2.8%gcc@4.9.3=linux-x86_64
-    module load zlib-1.2.8-gcc-4.9.3-v3ufwaahjnviyvgjcelo36nywx2ufj7z
-    # sqlite@3.8.5%gcc@4.9.3=linux-x86_64
-    module load sqlite-3.8.5-gcc-4.9.3-a3eediswgd5f3rmto7g3szoew5nhehbr
-    # readline@6.3%gcc@4.9.3=linux-x86_64
-    module load readline-6.3-gcc-4.9.3-se6r3lsycrwxyhreg4lqirp6xixxejh3
-    # python@3.5.1%gcc@4.9.3=linux-x86_64
-    module load python-3.5.1-gcc-4.9.3-5q5rsrtjld4u6jiicuvtnx52m7tfhegi
-    # py-setuptools@20.5%gcc@4.9.3=linux-x86_64
-    module load py-setuptools-20.5-gcc-4.9.3-4qr2suj6p6glepnedmwhl4f62x64wxw2
-    # py-nose@1.3.7%gcc@4.9.3=linux-x86_64
-    module load py-nose-1.3.7-gcc-4.9.3-pwhtjw2dvdvfzjwuuztkzr7b4l6zepli
-    # openblas@0.2.17%gcc@4.9.3+shared=linux-x86_64
-    module load openblas-0.2.17-gcc-4.9.3-pw6rmlom7apfsnjtzfttyayzc7nx5e7y
-    # py-numpy@1.11.0%gcc@4.9.3+blas+lapack=linux-x86_64
-    module load py-numpy-1.11.0-gcc-4.9.3-mulodttw5pcyjufva4htsktwty4qd52r
-    # curl@7.47.1%gcc@4.9.3=linux-x86_64
-    module load curl-7.47.1-gcc-4.9.3-ohz3fwsepm3b462p5lnaquv7op7naqbi
-    # autoconf@2.69%gcc@4.9.3=linux-x86_64
-    module load autoconf-2.69-gcc-4.9.3-bkibjqhgqm5e3o423ogfv2y3o6h2uoq4
-    # cmake@3.5.0%gcc@4.9.3~doc+ncurses+openssl~qt=linux-x86_64
-    module load cmake-3.5.0-gcc-4.9.3-x7xnsklmgwla3ubfgzppamtbqk5rwn7t
-    # expat@2.1.0%gcc@4.9.3=linux-x86_64
-    module load expat-2.1.0-gcc-4.9.3-6pkz2ucnk2e62imwakejjvbv6egncppd
-    # git@2.8.0-rc2%gcc@4.9.3+curl+expat=linux-x86_64
-    module load git-2.8.0-rc2-gcc-4.9.3-3bib4hqtnv5xjjoq5ugt3inblt4xrgkd
-
-The script may be further edited by removing unnecessary modules.
-
-
-^^^^^^^^^^^^^^^
-Module Prefixes
-^^^^^^^^^^^^^^^
-
-On some systems, modules are automatically prefixed with a certain
-string; ``spack module tcl loads`` needs to know about that prefix when it
-issues ``module load`` commands.  Add the ``--prefix`` option to your
-``spack module tcl loads`` commands if this is necessary.
-
-For example, consider the following on one system:
-
-.. code-block:: console
-
-    $ module avail
-    linux-SuSE11-x86_64/antlr-2.7.7-gcc-5.3.0-bdpl46y
-
-    $ spack module tcl loads antlr    # WRONG!
-    # antlr@2.7.7%gcc@5.3.0~csharp+cxx~java~python arch=linux-SuSE11-x86_64
-    module load antlr-2.7.7-gcc-5.3.0-bdpl46y
-
-    $ spack module tcl loads --prefix linux-SuSE11-x86_64/ antlr
-    # antlr@2.7.7%gcc@5.3.0~csharp+cxx~java~python arch=linux-SuSE11-x86_64
-    module load linux-SuSE11-x86_64/antlr-2.7.7-gcc-5.3.0-bdpl46y
-
--------------------------
 Module file customization
 -------------------------
 
-Module files are generated by post-install hooks after the successful
-installation of a package. The table below summarizes the essential
-information associated with the different file formats
-that can be generated by Spack:
-
-  +-----------------------------+--------------------+-------------------------------+----------------------------------------------+----------------------+
-  |                             | **Hook name**      |  **Default root directory**   | **Default template file**                    | **Compatible tools** |
-  +=============================+====================+===============================+==============================================+======================+
-  |  **TCL - Non-Hierarchical** | ``tcl``            |  share/spack/modules          | share/spack/templates/modules/modulefile.tcl | Env. Modules/LMod    |
-  +-----------------------------+--------------------+-------------------------------+----------------------------------------------+----------------------+
-  |  **Lua - Hierarchical**     | ``lmod``           |  share/spack/lmod             | share/spack/templates/modules/modulefile.lua | LMod                 |
-  +-----------------------------+--------------------+-------------------------------+----------------------------------------------+----------------------+
+The table below summarizes the essential information associated with the different file formats that can be generated by Spack:
 
 
-Spack ships with sensible defaults for the generation of module files, but
-you can customize many aspects of it to accommodate package or site specific needs.
++----------+-------------------+----------------+-------------------------+--------------------------------------------------+----------------------+
+| Language | Default           | Module variant | Default root directory  | Default template file                            | Compatible tools     |
+|          | hierarchical mode | support        |                         |                                                  |                      |
++==========+===================+================+=========================+==================================================+======================+
+| ``Tcl``  | non-hierarchical  | Environment    | ``share/spack/modules`` | ``share/spack/templates/modules/modulefile.tcl`` | Environment Modules, |
+|          |                   | Modules >= 5.1 |                         |                                                  | Lmod (with default   |
+|          |                   |                |                         |                                                  | options)             |
++----------+-------------------+----------------+-------------------------+--------------------------------------------------+----------------------+
+| ``Lua``  | hierarchical      | no             | ``share/spack/lmod``    | ``share/spack/templates/modules/modulefile.lua`` | Lmod                 |
++----------+-------------------+----------------+-------------------------+--------------------------------------------------+----------------------+
+
+Tcl module files generated with default options can be evaluated by both Environment Modules and Lmod.
+Options relying on features that only Environment Modules provides, such as :ref:`module variants <module-variants>`, are disabled by default, and their documentation states the minimum Environment Modules version they require.
+
+.. _flat-vs-hierarchical:
+
+Flat and hierarchical module files
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+In **flat** (non-hierarchical) mode, all module files are installed in a single directory.
+Default settings are such that:
+
+* Each module name encodes the package version, compiler, and a hash to distinguish builds with different configurations.
+* Every installed package has a visible module, and dependencies are made available through :ref:`autoloading <autoloading-dependencies>`.
+
+The naming scheme can be customized as the :ref:`modules-projections` section shows.
+
+In **hierarchical** mode, module files are organized into layers: ``Core``, ``Compiler``, and optionally additional layers such as ``mpi``, ``lapack``, or ``python``.
+Loading a compiler module extends ``MODULEPATH`` to reveal the packages built with that compiler.
+Similarly, loading an MPI module reveals the MPI-dependent packages, and so on.
+Users are therefore only offered packages that are coherent with their loaded environment.
+
+Flat mode is the default for ``tcl``, while hierarchical mode is the default for ``lmod``, but either generator supports either mode.
+Set ``hierarchical: true`` under the ``tcl`` key to enable hierarchical Tcl modules, or ``hierarchical: false`` under the ``lmod`` key to generate flat Lua modules.
+See :ref:`hierarchical-modules` for the full configuration options and tool-version requirements.
+
+
+Spack ships with sensible defaults for the generation of module files, but you can customize many aspects of it to accommodate package or site specific needs.
 In general you can override or extend the default behavior by:
 
- 1. overriding certain callback APIs in the Python packages
- 2. writing specific rules in the ``modules.yaml`` configuration file
- 3. writing your own templates to override or extend the defaults
+1. overriding certain callback APIs in the Python packages
+2. writing specific rules in the ``modules.yaml`` configuration file
+3. writing your own templates to override or extend the defaults
 
-The former method let you express changes in the run-time environment
-that are needed to use the installed software properly, e.g. injecting variables
-from language interpreters into their extensions. The latter two instead permit to
-fine tune the filesystem layout, content and creation of module files to meet
-site specific conventions.
+Overriding callback APIs lets you express changes in the run-time environment that are needed to use the installed software properly, e.g. injecting variables from language interpreters into their extensions.
+Configuration rules and custom templates instead permit you to fine-tune the filesystem layout, content and creation of module files to meet site-specific conventions.
 
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-Override API calls in ``package.py``
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.. index::
+   single: module set; configuring
+   :name: modules-yaml
 
-There are two methods that you can override in any ``package.py`` to affect the
-content of the module files generated by Spack. The first one:
+Configuration structure
+^^^^^^^^^^^^^^^^^^^^^^^
 
-.. code-block:: python
+The configuration files that control module generation behavior are named ``modules.yaml``.
+The default configuration looks like this:
 
-   def setup_run_environment(self, env):
-       pass
-
-can alter the content of the module file associated with the same package where it is overridden.
-The second method:
-
-.. code-block:: python
-
-   def setup_dependent_run_environment(self, env, dependent_spec):
-       pass
-
-can instead inject run-time environment modifications in the module files of packages
-that depend on it. In both cases you need to fill ``run_env`` with the desired
-list of environment modifications.
-
-.. admonition:: The ``r`` package and callback APIs
-
-  An example in which it is crucial to override both methods
-  is given by the ``r`` package. This package installs libraries and headers
-  in non-standard locations and it is possible to prepend the appropriate directory
-  to the corresponding environment variables:
-
-  ================== =================================
-   LIBRARY_PATH       ``self.prefix/rlib/R/lib``
-   LD_LIBRARY_PATH    ``self.prefix/rlib/R/lib``
-   CPATH              ``self.prefix/rlib/R/include``
-  ================== =================================
-
-  with the following snippet:
-
-  .. literalinclude:: _spack_root/var/spack/repos/builtin/packages/r/package.py
-     :pyobject: R.setup_run_environment
-
-  The ``r`` package also knows which environment variable should be modified
-  to make language extensions provided by other packages available, and modifies
-  it appropriately in the override of the second method:
-
-  .. literalinclude:: _spack_root/var/spack/repos/builtin/packages/r/package.py
-     :pyobject: R.setup_dependent_run_environment
-
-.. _modules-yaml:
-
-^^^^^^^^^^^^^^^^^^^^^^^^^^
-Write a configuration file
-^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-The configuration files that control module generation behavior
-are named ``modules.yaml``. The default configuration:
-
-.. literalinclude:: _spack_root/etc/spack/defaults/modules.yaml
+.. literalinclude:: _spack_root/etc/spack/defaults/base/modules.yaml
    :language: yaml
 
-activates the hooks to generate ``tcl`` module files and inspects
-the installation folder of each package for the presence of a set of subdirectories
-(``bin``, ``man``, ``share/man``, etc.). If any is found its full path is prepended
-to the environment variables listed below the folder name.
+You can define one or more **module sets**, each of which can be configured separately with regard to install location, naming scheme, inclusion and exclusion, autoloading, et cetera.
 
-""""""""""""""""""""
-Activate other hooks
-""""""""""""""""""""
+The default module set is aptly named ``default``.
+All :ref:`Spack commands that operate on modules <maintaining-module-files>` apply to the ``default`` module set, unless another module set is specified explicitly (with the ``--name`` flag).
 
-Any other module file generator shipped with Spack can be activated adding it to the
-list under the ``enable`` key in the module file. Currently the only generator that
-is not active by default is ``lmod``, which produces hierarchical lua module files.
-
-Each module system can then be configured separately. In fact, you should list configuration
-options that affect a particular type of module files under a top level key corresponding
-to the generator being customized:
+To automatically generate module files when packages are installed, add the desired module systems to the ``enable`` list:
 
 .. code-block:: yaml
 
    modules:
-     enable:
+     default:
+       enable:
        - tcl
        - lmod
-     tcl:
-       # contains environment modules specific customizations
-     lmod:
-       # contains lmod specific customizations
 
-In general, the configuration options that you can use in ``modules.yaml`` will
-either change the layout of the module files on the filesystem, or they will affect
-their content. For the latter point it is possible to use anonymous specs
-to fine tune the set of packages on which the modifications should be applied.
+The module files of the packages that a Spack command installs are written when that command ends.
+While a command is still running, a package it has already installed may not have a module file yet, also when another command uses that package as a dependency.
+If a command is killed before it ends, generate the missing module files with ``spack module tcl refresh`` or ``spack module lmod refresh``.
+
+Spack writes each module file to a temporary file in the same directory, then renames it over the previous version, so a module system never reads a partially written file.
+Creating, rewriting or removing a module file therefore requires write permission on the directory that contains it.
+The directories that Spack creates for module files follow the umask, and get in addition the group and the write access that the :ref:`package permissions <package_permissions>` set for ``all``.
+
+You can configure the behavior of either module system separately, under a key corresponding to the generator being customized:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       tcl:
+         # contains environment modules specific customizations
+       lmod:
+         # contains lmod specific customizations
+
+In general, the configuration options that you can use in ``modules.yaml`` will either change the layout of the module files on the filesystem, or they will affect their content.
+For the latter point it is possible to use :ref:`spec patterns <sec-specs>` to fine-tune the set of packages on which the modifications should be applied.
+
+The default module root can be overridden for any module set by changing the ``roots`` key of the configuration.
+For example, to install ``tcl`` modules to a custom path:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       roots:
+         tcl: /path/to/install/tcl/modules
+
+By default, an architecture-specific directory is added to the root directory.
+A module set may override that behavior by setting the ``arch_folder`` config value to ``false``.
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       roots:
+         tcl: /path/to/install/tcl/modules
+       arch_folder: false
+
+Spack processes that change module files take an exclusive lock on the ``.spack-lock`` file in the module root, so that concurrent commands like ``spack install`` and ``spack uninstall`` write the files they share one at a time.
+When the module root is shared by several users, the lock file must be writable by all of them: Spack creates it with the group and the write access configured in ``packages:all:permissions``.
+These are applied again to the module root and to the lock file by ``spack module <type> refresh --delete-tree``, when run by the user who owns them.
+A process waits for the lock up to ``config:db_lock_timeout`` seconds, then warns that it did not update its module files.
+Setting ``config:locks`` to ``false`` disables the lock.
+
+Module layout
+^^^^^^^^^^^^^
+
+By default, Spack encodes the package version, compiler, and a short hash into every module name to distinguish builds with different configurations.
+The options in this section let you change where module files are placed on the filesystem, how they are named, whether to arrange them in a hierarchy, whether they define package variants, and which version is the default.
+
+.. index::
+   single: module projection
+   :name: modules-projections
+
+Naming and projections
+""""""""""""""""""""""
+
+Spack provides three options to make module names shorter and easier to read.
+The first is a global setting to adjust the hash length.
+It accepts values from 0 to 32 (default: 7):
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       tcl:
+         hash_length: 7
+
+A hash length of 0 removes the hash completely, making the module name more readable, but also more subject to naming conflicts.
+
+The second option is ``suffixes``, which appends a string to the names of modules matching a spec.
+For example, the following configuration adds a ``python3.12`` suffix to any package built with Python 3.12:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       tcl:
+         all:
+           suffixes:
+             ^python@3: "python{^python.version.up_to_2}"
+             ^openblas: "openblas"
+
+This is useful to know which version of Python a set of Python extensions is associated with.
+Likewise, the ``openblas`` string is attached to any program that has ``openblas`` in the spec, most likely via the ``+blas`` variant specification.
+
+The third, and most flexible, option is to change the entire naming convention using the projections format covered in :ref:`view_projections`:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       tcl:
+         projections:
+           all: "{name}/{version}-{compiler.name}-{compiler.version}-module"
+           ^mpi: "{name}/{version}-{^mpi.name}-{^mpi.version}-{compiler.name}-{compiler.version}-module"
+
+Note that the default projection for module files differs by mode:
+
+* In hierarchical mode it is ``{name}/{version}``
+* In flat mode it is ``{name}/{version}-{compiler.name}-{compiler.version}``
+
+.. _hierarchical-modules:
+
+Hierarchical module files
+"""""""""""""""""""""""""
+
+Three keys control the shape of the hierarchy:
+
+* ``core_compilers`` lists the compilers whose packages go in the ``Core`` layer.
+* ``core_specs`` lists any additional packages that should also go in ``Core``, bypassing the normal hierarchy.
+* ``hierarchy`` lists the virtual packages that define the additional layers beyond ``Core`` and ``Compiler``.
+
+The configuration below generates a hierarchy in which the ``python``, ``lapack``, and ``mpi`` layers can be switched independently:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       lmod:
+         core_compilers:
+         - "gcc@13"
+         core_specs:
+         - "r"
+         hierarchy:
+         - "mpi"
+         - "lapack"
+         - "python"
+
+For ``tcl``, whose default layout is flat, add ``hierarchical: true`` to the same configuration (this requires either Environment Modules >= 5.6 or Lmod >= 8.7.31).
+
+Note that ``core_specs`` bypasses the hierarchy that allows the module tool to safely switch between coherent software stacks, so the user is responsible for maintaining consistency among those packages.
+
+.. _module-variants:
+
+Package variants and module files for several installations
+"""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
+
+.. note::
+
+   Module files define variants with the `variant`_ command of `Environment Modules`_.
+   This requires version 5.1 or newer, with the `advanced module version specifiers`_ configuration option enabled.
+
+Several installations of the same package version can be written to one Tcl module file, and ``module load`` selects one of them by its :ref:`variants<basic-variants>`.
+This is enabled by the ``variants`` key under the ``tcl`` module configuration, which accepts the values:
+
+* ``none`` (default): do not define variants in module files
+* ``all``: define all variants from the installed spec in the module file, except those reserved by Spack such as ``patches`` or ``dev_path``
+
+.. _Environment Modules: https://modules.readthedocs.io/en/stable/
+.. _variant: https://modules.readthedocs.io/en/stable/modulefile.html#mfcmd-variant
+.. _advanced module version specifiers: https://modules.readthedocs.io/en/stable/module.html#advanced-module-version-specifiers
+.. _collection_pin_version: https://modules.readthedocs.io/en/stable/module.html#mconfig-collection_pin_version
+
+.. _module-variants-folding:
+
+For example, with two installations of ``zlib@1.3.2`` that differ only in the ``shared`` variant, and the following configuration:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       tcl:
+         variants: all
+
+Spack writes a single ``zlib/1.3.2-gcc-13.3.0`` module file, and ``spack module tcl find`` prints the variants of each installation after the module name:
+
+.. code-block:: console
+
+   $ spack module tcl find zlib~shared
+   zlib/1.3.2-gcc-13.3.0+optimize+pic~shared build_system=makefile hash=ickxcoy
+   $ spack module tcl find zlib+shared
+   zlib/1.3.2-gcc-13.3.0+optimize+pic+shared build_system=makefile hash=vzg6net
+
+Users select an installation by stating its variants on the ``module load`` command line:
+
+.. code-block:: console
+
+   $ module load -v zlib +shared
+   Loading zlib/1.3.2-gcc-13.3.0{build_system=makefile:hash=vzg6net:+optimize:+pic:+shared}
+
+Stating all the variants is not needed, and several installations may match the ones stated.
+``module load`` then selects the one that was installed first.
+Here ``zlib ~shared`` was installed before ``zlib +shared``, so a plain ``module load zlib`` loads it:
+
+.. code-block:: console
+
+   $ module load -v zlib
+   Loading zlib/1.3.2-gcc-13.3.0{build_system=makefile:hash=ickxcoy:+optimize:+pic:-shared}
+
+Installing another ``zlib@1.3.2`` later does not change what these commands load.
+The order is the one in which the installations were completed, whether they were requested or installed as dependencies.
+An installation built as a dependency of another installation of the same package version is thus selected before it.
+To have an installation selected before the older ones, list it under ``defaults``, see `Default module versions`_.
+
+If the stated variants do not match any installation, the error lists the installed configurations:
+
+.. code-block:: console
+
+   $ module load zlib -pic +shared
+   Loading zlib/1.3.2-gcc-13.3.0{-pic:+shared}
+     ERROR: Specified package is not installed, available packages for this version are:
+       * "build_system=makefile +optimize +pic ~shared hash=ickxcoy"
+       * "build_system=makefile +optimize +pic +shared hash=vzg6net"
+     ERROR: Module evaluation aborted
+
+After setting or unsetting ``variants`` on an existing module tree, regenerate it with ``spack module tcl refresh --delete-tree -y``.
+A plain ``refresh`` leaves the module files written with the previous setting in place, and ``module load`` may pick one of them.
+
+.. rubric:: Hashes and dependencies
+
+With ``variants: all``, the hash moves from the module name to a ``hash`` variant.
+The ``hash_length`` option is then ignored, and Spack warns if it is set to a non-zero value.
+Two installations in the same module file may have the same variants, when they differ only by their dependencies:
+
+.. code-block:: console
+
+   $ spack install hdf5@1.14 ^openmpi
+   $ spack install hdf5@1.14 ^mpich
+
+The ``hash`` variant tells them apart: ``spack module tcl find`` prints it for an installation, and ``module load`` selects by it:
+
+.. code-block:: console
+
+   $ spack module tcl find hdf5 ^mpich
+   $ module load hdf5 hash=hyob6r5
+
+The ``depends-on`` lines of dependent module files state the ``hash`` variant only.
+A dependent thus keeps loading the installation it was built against, whatever is later added to or removed from the module file of its dependency.
+
+.. rubric:: Differences between Spack and Environment Modules
+
+The ``module`` command reads variants with the syntax of Environment Modules, which differs from the Spack spec syntax:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Spack spec
+     - ``module`` command line
+   * - ``+man``, ``~man``
+     - ``+man``, ``~man`` or ``-man``
+   * - ``libs=shared,static``
+     - ``libs=shared_static``
+   * - ``languages=c,c++``
+     - ``languages=c_cxx``
+   * - ``device=ch3:sock``
+     - ``device=ch3_sock``
+   * - ``use_vtkm=on``
+     - ``use_vtkm=on_``
+   * - ``@2.53.0``
+     - ``@2.53.0-gcc-15.2.1``, the version part of the module name
+   * - ``%gcc``, ``^zlib``
+     - not supported, read as names of other modules to load
+
+A shell expands a word starting with ``~`` to a home directory, so write ``-shared``, or append the boolean variants to the module name as in ``zlib/1.3.2-gcc-13.3.0~shared``.
+``spack module tcl find`` and ``spack module tcl loads`` print module names in the latter form.
+
+Some variants exist only under a condition: ``python`` has a ``tix`` variant only when built with ``+tkinter``.
+An installation that does not have the variant is selected as if the variant were disabled.
+For example, with ``python +tkinter +tix`` and ``python ~tkinter`` in the same module file, ``module load python ~tix`` loads ``python ~tkinter``.
+For a variant that takes a value, the value to state is ``none``.
+
+Only one installation of a module file can be loaded at a time.
+
+.. tip::
+
+   ``module save`` does not record the variants of the installations loaded, so ``module restore`` loads the ones a plain ``module load`` selects.
+   To record them, enable the `collection_pin_version`_ configuration option of Environment Modules:
+
+   .. code-block:: console
+
+      $ module config collection_pin_version 1
+      $ module load zlib +shared
+      $ module save mywork
+      $ module saveshow mywork
+      module use --append /home/user/spack/share/spack/modules/linux-ubuntu24.04-alderlake
+      module load zlib/1.3.2-gcc-13.3.0 build_system=makefile hash=vzg6net +optimize +pic +shared
+
+.. rubric:: Maintaining the module files
+
+Spack writes a module file again when a command installs or uninstalls one of its installations, and deletes it when none remain.
+
+To leave an installation out of a module file, use the ``exclude`` option.
+``spack module tcl rm`` does not last: the installation is still in the database, and is written back the next time the module file is.
+Until then, ``spack module tcl find`` and ``spack module tcl loads`` still print a module name for it, which ``module load`` refuses.
+
+The ``spack module tcl`` subcommands account for the installations in the same module file:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Command
+     - With several installations in one module file
+   * - ``find``
+     - prints the module name without variants when the spec matches several of them
+   * - ``loads``
+     - prints one load line per module file, and comments out the others
+   * - ``rm``, ``refresh``
+     - also list the other installations in the module files they write
+   * - ``setdefault``
+     - refuses, as the ``default`` symlink would point to all of them
+
+.. rubric:: Projections and templates
+
+Installations are in the same module file when they have the same version and the same :ref:`projected<modules-projections>` name.
+Add a token to the projection, such as ``{^mpi.name}``, to keep them in separate module files.
+A projection without ``{version}`` gives different versions the same name, and ``spack module tcl refresh`` reports a name clash.
+
+With ``variants: all``, a module file is rendered from a single template, so set the ``template`` option for a whole package or for a package version.
+Spack reports a configuration error if the installations of a module file are configured with different templates, and ``spack audit configs`` flags a ``template`` set under any other constraint.
+
+Default module versions
+"""""""""""""""""""""""
+
+To pin a specific version as the default, add a ``defaults`` key to your modules configuration:
+
+.. code-block:: yaml
+
+   modules:
+     my-module-set:
+       tcl:
+         defaults:
+         - gcc@10.2.1
+         - hdf5@1.2.10+mpi+hl%gcc
+
+The spec can be as specific as needed.
+If multiple packages in the same directory match, the last one generated wins.
+In a module file :ref:`holding several installations<module-variants-folding>`, the installation matching a default is listed first, so a plain ``module load`` selects it.
+
+Module content
+^^^^^^^^^^^^^^
+
+When a user loads a module, the module system executes the module file, which sets environment variables and optionally loads dependencies.
+Spack populates module files from three sources:
+
+* Prefix inspections derived automatically from the installation layout
+* Rules in ``modules.yaml`` applied to matching packages
+* Callbacks defined in ``package.py`` for package-specific logic
+
+The options in this section let you control which dependencies are autoloaded, what environment variables are set and for which packages, and which module files are generated at all.
+
+.. index::
+   single: autoloading
+   :name: autoloading-dependencies
+
+Autoloading and hiding dependencies
+""""""""""""""""""""""""""""""""""""
+
+Each package's module file sets only the environment variables for that package itself.
+Autoloading handles the rest: when a module is loaded, Spack can automatically load the modules for its dependencies, so users do not need to track them manually.
+
+The ``autoload`` key controls the autoloading behavior, and can take one of these values:
+
+* ``none``: no autoloading
+* ``run``: autoload direct *run* type dependencies
+* ``direct``: autoload direct *link and run* type dependencies
+* ``all``: autoload all dependencies
+
+``direct`` is the most correct choice, but ``run`` is often sufficient and may be faster to load.
+
+``hide_implicits: true`` limits ``module avail`` to only the packages you explicitly installed, while still autoloading hidden dependencies.
+We recommend enabling both options together:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       tcl:
+         hide_implicits: true
+         all:
+           autoload: direct # or 'run'
+       lmod:
+         hide_implicits: true
+         all:
+           autoload: direct # or 'run'
+
+This ensures all runtime variables are set correctly, limits visible modules to what users explicitly installed, and makes shorter module names easier to use without conflicts (see :ref:`modules-projections`).
+
+Module conflicts
+""""""""""""""""
+
+Tcl and Lua modules allow for explicit conflicts between module files.
+Using the ``conflict`` key under a spec pattern, you can prevent two incompatible modules from being loaded at the same time:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       tcl:
+         all:
+           conflict:
+           - "{name}"
+           - "intel/14.0.1"
+
+This prevents loading any other version of the same package (via ``{name}``) or ``intel/14.0.1``.
+For Lmod, and for Environment Modules versions prior to 4.2, the conflict must be expressed on both module files conflicting with each other.
+
+.. _customize-env-modifications:
+
+Global environment modifications
+"""""""""""""""""""""""""""""""""
+
+Spack automatically adds environment variable modifications to every module file by inspecting the installation prefix.
+The ``prefix_inspections`` section maps relative paths inside the prefix to the environment variables that should be updated with them.
+In the configuration, paths are written relative to the installation prefix, so ``./bin`` means ``<prefix>/bin``, and ``./`` means ``<prefix>`` itself:
+
+.. code-block:: yaml
+
+   modules:
+     prefix_inspections:
+       ./bin:
+       - PATH
+       ./man:
+       - MANPATH
+       ./:
+       - CMAKE_PREFIX_PATH
+
+Unlike other module settings, ``prefix_inspections`` placed at the top ``modules`` level applies to all module sets at once.
+An inspection is only applied when the corresponding subdirectory exists in the installation prefix.
+The table below lists the default inspections:
+
++--------------------------------+--------------------------------+
+| Path                           | Environment variable           |
++================================+================================+
+| ``<prefix>/bin``               | ``PATH``                       |
++--------------------------------+--------------------------------+
+| ``<prefix>/man``               | ``MANPATH``                    |
++--------------------------------+--------------------------------+
+| ``<prefix>/share/man``         | ``MANPATH``                    |
++--------------------------------+--------------------------------+
+| ``<prefix>/share/aclocal``     | ``ACLOCAL_PATH``               |
++--------------------------------+--------------------------------+
+| ``<prefix>/lib/pkgconfig``     | ``PKG_CONFIG_PATH``            |
++--------------------------------+--------------------------------+
+| ``<prefix>/lib64/pkgconfig``   | ``PKG_CONFIG_PATH``            |
++--------------------------------+--------------------------------+
+| ``<prefix>/share/pkgconfig``   | ``PKG_CONFIG_PATH``            |
++--------------------------------+--------------------------------+
+| ``<prefix>``                   | ``CMAKE_PREFIX_PATH``          |
++--------------------------------+--------------------------------+
+| ``<prefix>/lib`` (macOS)       | ``DYLD_FALLBACK_LIBRARY_PATH`` |
++--------------------------------+--------------------------------+
+| ``<prefix>/lib64`` (macOS)     | ``DYLD_FALLBACK_LIBRARY_PATH`` |
++--------------------------------+--------------------------------+
+
+On Linux, ``LD_LIBRARY_PATH`` is omitted: Spack packages embed RPATHs, making it unnecessary, and setting it globally affects system executables.
+
+To suppress a variable from all module files, use ``exclude_env_vars``:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       tcl:
+         all:
+           filter:
+             exclude_env_vars: ["CPATH", "LIBRARY_PATH"]
+
+.. index::
+   single: anonymous spec; in modules.yaml
 
 .. _anonymous_specs:
 
-""""""""""""""""""""""""""""
-Selection by anonymous specs
-""""""""""""""""""""""""""""
+Selective environment modifications
+"""""""""""""""""""""""""""""""""""
 
-In the configuration file you can use *anonymous specs* (i.e. specs
-that **are not required to have a root package** and are thus used just
-to express constraints) to apply certain modifications on a selected set
-of the installed software. For instance, in the snippet below:
+The ``environment`` key lets you set, prepend, or unset variables for any set of packages matching a spec pattern.
+This is useful when you want to apply a change to many packages at once, or when you prefer to keep the logic in configuration rather than in :ref:`package.py <override-api-calls-in-package-py>`.
 
-.. code-block:: yaml
-
-   modules:
-     tcl:
-       # The keyword `all` selects every package
-       all:
-         environment:
-           set:
-             BAR: 'bar'
-       # This anonymous spec selects any package that
-       # depends on openmpi. The double colon at the
-       # end clears the set of rules that matched so far.
-       ^openmpi::
-         environment:
-           set:
-             BAR: 'baz'
-       # Selects any zlib package
-       zlib:
-         environment:
-           prepend_path:
-             LD_LIBRARY_PATH: 'foo'
-       # Selects zlib compiled with gcc@4.8
-       zlib%gcc@4.8:
-         environment:
-           unset:
-           - FOOBAR
-
-you are instructing Spack to set the environment variable ``BAR=bar`` for every module,
-unless the associated spec satisfies ``^openmpi`` in which case ``BAR=baz``.
-In addition in any spec that satisfies ``zlib`` the value ``foo`` will be
-prepended to ``LD_LIBRARY_PATH`` and in any spec that satisfies ``zlib%gcc@4.8``
-the variable ``FOOBAR`` will be unset.
-
-.. note::
-   Order does matter
-     The modifications associated with the ``all`` keyword are always evaluated
-     first, no matter where they appear in the configuration file. All the other
-     spec constraints are instead evaluated top to bottom.
-
-""""""""""""""""""""""""""""""""""""""""""""
-Blacklist or whitelist specific module files
-""""""""""""""""""""""""""""""""""""""""""""
-
-You can use anonymous specs also to prevent module files from being written or
-to force them to be written. Consider the case where you want to hide from users
-all the boilerplate software that you had to build in order to bootstrap a new
-compiler. Suppose for instance that ``gcc@4.4.7`` is the compiler provided by
-your system. If you write a configuration file like:
+The following example shows the four main pattern forms and the operations available under ``environment``:
 
 .. code-block:: yaml
 
    modules:
-     tcl:
-       whitelist: ['gcc', 'llvm']  # Whitelist will have precedence over blacklist
-       blacklist: ['%gcc@4.4.7']   # Assuming gcc@4.4.7 is the system compiler
-
-you will prevent the generation of module files for any package that
-is compiled with ``gcc@4.4.7``, with the only exception of any ``gcc``
-or any ``llvm`` installation.
-
-
-.. _modules-naming-scheme:
-
-"""""""""""""""""""""""""""
-Customize the naming scheme
-"""""""""""""""""""""""""""
-
-The names of environment modules generated by spack are not always easy to
-fully comprehend due to the long hash in the name. There are two module
-configuration options to help with that. The first is a global setting to
-adjust the hash length. It can be set anywhere from 0 to 32 and has a default
-length of 7. This is the representation of the hash in the module file name and
-does not affect the size of the package hash. Be aware that the smaller the
-hash length the more likely naming conflicts will occur. The following snippet
-shows how to set hash length in the module file names:
-
-.. code-block:: yaml
-
-   modules:
-     tcl:
-       hash_length: 7
-
-To help make module names more readable, and to help alleviate name conflicts
-with a short hash, one can use the ``suffixes`` option in the modules
-configuration file. This option will add strings to modules that match a spec.
-For instance, the following config options,
-
-.. code-block:: yaml
-
-   modules:
-     tcl:
-       all:
-         suffixes:
-           ^python@2.7.12: 'python-2.7.12'
-           ^openblas: 'openblas'
-
-will add a ``python-2.7.12`` version string to any packages compiled with
-python matching the spec, ``python@2.7.12``. This is useful to know which
-version of python a set of python extensions is associated with. Likewise, the
-``openblas`` string is attached to any program that has openblas in the spec,
-most likely via the ``+blas`` variant specification.
-
-.. note::
-   TCL module files
-     A modification that is specific to ``tcl`` module files is the possibility
-     to change the naming scheme of modules.
-
-     .. code-block:: yaml
-
-       modules:
-         tcl:
-           naming_scheme: '{name}/{version}-{compiler.name}-{compiler.version}'
-           all:
-             conflict:
-               - '{name}'
-               - 'intel/14.0.1'
-
-     will create module files that will conflict with ``intel/14.0.1`` and with the
-     base directory of the same module, effectively preventing the possibility to
-     load two or more versions of the same software at the same time. The tokens
-     that are available for use in this directive are the same understood by
-     the :meth:`~spack.spec.Spec.format` method.
-
-
-.. note::
-   LMod hierarchical module files
-     When ``lmod`` is activated Spack will generate a set of hierarchical lua module
-     files that are understood by LMod. The hierarchy will always contain the
-     two layers ``Core`` / ``Compiler`` but can be further extended to
-     any of the virtual dependencies present in Spack. A case that could be useful in
-     practice is for instance:
-
-     .. code-block:: yaml
-
-       modules:
-         enable:
-           - lmod
-         lmod:
-           core_compilers:
-             - 'gcc@4.8'
-           hierarchy:
-             - 'mpi'
-             - 'lapack'
-
-     that will generate a hierarchy in which the ``lapack`` and ``mpi`` layer can be switched
-     independently. This allows a site to build the same libraries or applications against different
-     implementations of ``mpi`` and ``lapack``, and let LMod switch safely from one to the
-     other.
-
-.. warning::
-  Deep hierarchies and ``lmod spider``
-   For hierarchies that are deeper than three layers ``lmod spider`` may have some issues.
-   See `this discussion on the LMod project <https://github.com/TACC/Lmod/issues/114>`_.
-
-""""""""""""""""""""""""""""""""""""
-Filter out environment modifications
-""""""""""""""""""""""""""""""""""""
-
-Modifications to certain environment variables in module files are there by
-default, for instance because they are generated by prefix inspections.
-If you want to prevent modifications to some environment variables, you can
-do so by using the environment blacklist:
-
-.. code-block:: yaml
-
-   modules:
-     tcl:
-       all:
-         filter:
-           # Exclude changes to any of these variables
-           environment_blacklist: ['CPATH', 'LIBRARY_PATH']
-
-The configuration above will generate module files that will not contain
-modifications to either ``CPATH`` or ``LIBRARY_PATH``.
-
-
-.. _autoloading-dependencies:
-
-"""""""""""""""""""""
-Autoload dependencies
-"""""""""""""""""""""
-
-In some cases it can be useful to have module files that automatically load
-their dependencies.  This may be the case for Python extensions, if not
-activated using ``spack activate``:
-
-.. code-block:: yaml
-
-   modules:
-     tcl:
-       ^python:
-         autoload: 'direct'
-
-The configuration file above will produce module files that will
-load their direct dependencies if the package installed depends on ``python``.
-The allowed values for the ``autoload`` statement are either ``none``,
-``direct`` or ``all``.  The default is ``none``.
-
-.. tip::
-  Building external software
-     Setting ``autoload`` to ``direct`` for all packages can be useful
-     when building software outside of a Spack installation that depends on
-     artifacts in that installation.  E.g. (adjust ``lmod`` vs ``tcl``
-     as appropriate):
-
-  .. code-block:: yaml
-
-     modules:
-       lmod:
+     default:
+       tcl:
+         # Selects every package
          all:
-           autoload: 'direct'
+           environment:
+             set:
+               BAR: "bar"
+         # Selects MPI-dependent packages. The :: clears previously matched rules
+         ^mpi::
+           environment:
+             set:
+               BAR: "baz"
+         # Selects any zlib package
+         zlib:
+           environment:
+             prepend_path:
+               LD_LIBRARY_PATH: "{prefix}/lib"
+         # Selects zlib compiled with gcc@13
+         zlib%gcc@13:
+           environment:
+             unset:
+             - FOOBAR
 
-.. note::
-  TCL prerequisites
-     In the ``tcl`` section of the configuration file it is possible to use
-     the ``prerequisites`` directive that accepts the same values as
-     ``autoload``. It will produce module files that have a ``prereq``
-     statement instead of automatically loading other modules.
+Each rule selects a set of packages and applies the corresponding modifications:
 
-------------------------
+* ``all``: sets ``BAR=bar`` for every module.
+* For specs matching ``^mpi::``: ``BAR`` is overridden to ``baz``.
+  The trailing ``::`` clears all previously matched rules, so the ``all`` block's ``BAR=bar`` does not carry over.
+* ``zlib``: prepends ``{prefix}/lib`` to ``LD_LIBRARY_PATH``.
+* ``zlib%gcc@13``: unsets ``FOOBAR``.
+
+The ``all`` block is always evaluated first regardless of where it appears in the file.
+All other rules are evaluated top to bottom.
+As general advice, set only the variables a package actually needs: unexpected interactions with other tools are hard to debug.
+
+.. _override-api-calls-in-package-py:
+
+Package-specific environment modifications
+""""""""""""""""""""""""""""""""""""""""""
+
+Two methods in ``package.py`` let you inject environment modifications directly into module files.
+
+``setup_run_environment`` sets variables based on the package's own spec:
+
+.. code-block:: python
+
+   def setup_run_environment(self, env: EnvironmentModifications) -> None:
+       if self.spec.satisfies("+foo"):
+           env.set("FOO", "bar")
+
+``setup_dependent_run_environment`` allows a package to set variables in the module files of its dependents.
+This is used in interpreter packages such as ``python``, ``r``, and ``perl``.
+When a dependent is built, the interpreter prepends the dependent's prefix to its search path (``PYTHONPATH``, ``R_LIBS``, or ``PERL5LIB``) so the interpreter can locate it at runtime.
+A simplified ``python`` package looks like this:
+
+.. code-block:: python
+
+   def setup_dependent_run_environment(
+       self, env: EnvironmentModifications, dependent_spec: Spec
+   ) -> None:
+       if dependent_spec.package.extends(self.spec):
+           env.prepend_path("PYTHONPATH", dependent_spec.prefix.lib.python)
+
+This ensures every Python extension has its library directory on ``PYTHONPATH`` without repeating the logic in each extension's ``setup_run_environment``.
+
+Modules relative to environment views
+""""""""""""""""""""""""""""""""""""""
+
+When a Spack :ref:`environment <environments>` uses a view, you can configure a module set to generate module files relative to the view paths instead of the install tree.
+This requires a view whose :ref:`projection <configuring_environment_views>` assigns each package a unique subdirectory.
+
+The ``use_view`` key controls this behavior:
+
+* ``true``: use the default view of the environment.
+* a view name (e.g. ``my_view``): use that named view; prefix inspections are then relative to each package's path in the view.
+* ``false``: disabled (the default).
+
+.. code-block:: yaml
+
+   spack:
+     modules:
+       view_relative_modules:
+         use_view: my_view
+       prefix_inspections:
+         ./bin:
+         - PATH
+     view:
+       my_view:
+         root: /path/to/my/view
+         projections:
+           all: "{name}-{hash}"
+
+The ``view`` key is discussed in detail in :ref:`Configuring environment views <configuring_environment_views>`.
+With this configuration the generated module for package ``foo`` would set ``PATH`` to include ``/path/to/my/view/foo-<hash>/bin`` instead of ``/spack/prefix/foo/bin``.
+This is useful for large deployments where view paths are simpler and more stable than install-tree paths.
+
+Excluding packages
+""""""""""""""""""
+
+The ``exclude`` and ``include`` keys control which packages get module files generated.
+For example, to suppress module files for all packages compiled with the system compiler except ``gcc`` and ``llvm`` themselves:
+
+.. code-block:: yaml
+
+   modules:
+     default:
+       tcl:
+         include: ["gcc", "llvm"]  # include will have precedence over exclude
+         exclude: ["%gcc@13"]   # Assuming gcc@13 is the system compiler
+
+This suppresses module files for every package compiled with ``gcc@13``, except ``gcc`` and ``llvm``.
+
+Combining ``exclude`` and ``autoload`` is safe: when a dependency has no module file, ``autoload`` simply omits its load statement.
+
+.. _maintaining-module-files:
+
 Maintaining Module Files
 ------------------------
 
-Each type of module file has a command with the same name associated
-with it. The actions these commands permit are usually associated
-with the maintenance of a production environment. Here's, for instance,
-a sample of the features of the ``spack module tcl`` command:
+Spack provides ``spack module tcl`` and ``spack module lmod`` commands for managing module files.
+The available subcommands are:
 
 .. command-output:: spack module tcl --help
 
 .. _cmd-spack-module-refresh:
 
-^^^^^^^^^^^^^^^^^^^^^^^^^^
-Refresh the set of modules
-^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-The subcommand that regenerates module files to update their content or
-their layout is ``refresh``:
+The ``refresh`` subcommand regenerates module files.
+Use the optional ``constraint`` argument to regenerate only packages matching a spec pattern.
+Pass ``--delete-tree`` to delete the entire module tree before regenerating, which is useful to handle a radical layout change.
 
 .. command-output:: spack module tcl refresh --help
 
-A set of packages can be selected using anonymous specs for the optional
-``constraint`` positional argument. Optionally the entire tree can be deleted
-before regeneration if the change in layout is radical.
-
 .. _cmd-spack-module-rm:
 
-^^^^^^^^^^^^^^^^^^^
-Delete module files
-^^^^^^^^^^^^^^^^^^^
-
-If instead what you need is just to delete a few module files, then the right
-subcommand is ``rm``:
+The ``rm`` subcommand deletes module files.
+By default, Spack asks for confirmation before deleting; pass ``-y`` to skip the prompt in scripts.
 
 .. command-output:: spack module tcl rm --help
 
-.. note::
-  We care about your module files!
-   Every modification done on modules
-   that are already existing will ask for a confirmation by default. If
-   the command is used in a script it is possible though to pass the
-   ``-y`` argument, that will skip this safety measure.
+.. _cmd-spack-module-find:
+
+The ``find`` subcommand translates a spec into its module name, which is useful for scripting:
+
+.. command-output:: spack module tcl find --help
+
+.. code-block:: console
+
+   $ spack module tcl find openmpi
+   openmpi/5.0.6-gcc-13.3.0-fjv7c7n
+
+The spec must match one installation that has a module file, or :ref:`several installations in the same module file<module-variants-folding>`.
+Installations excluded from module files, with ``exclude`` or ``exclude_implicits``, are not counted.
+
+.. _cmd-spack-module-setdefault:
+
+The ``setdefault`` subcommand marks a specific module version as the default, creating a ``default`` symlink:
+
+.. command-output:: spack module lmod setdefault --help
+
+
+.. _modules-in-shell-scripts:
+
+Using Spack modules in shell scripts
+-------------------------------------
+
+Spack's shell functions and the ``module`` command are only available after sourcing the appropriate setup file.
+Assuming Spack is installed in ``$SPACK_ROOT``, run the appropriate command for your shell:
+
+.. code-block:: console
+
+   # For bash/zsh/sh
+   $ . $SPACK_ROOT/share/spack/setup-env.sh
+
+   # For tcsh/csh
+   $ source $SPACK_ROOT/share/spack/setup-env.csh
+
+   # For fish
+   $ . $SPACK_ROOT/share/spack/setup-env.fish
+
+To have Spack's shell support available at every login, add the appropriate line above to your shell's startup file (``.profile``, ``.bashrc``, or ``.cshrc``).
+
+.. _cmd-spack-module-loads:
+
+``spack module tcl loads``
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``spack module tcl loads`` (or ``spack module lmod loads``) generates ``module load`` statements for a spec.
+This is useful in scripts where calling ``spack load`` directly would be too slow.
+
+The ``--dependencies`` flag includes load statements for all dependencies.
+This is usually not needed since Spack packages embed RPATHs, but some packages, in particular Python extensions, do not.
+
+.. code-block:: console
+
+   $ spack module tcl loads --dependencies openmpi
+   # hwloc@2.11.2%gcc@13.3.0 arch=linux-ubuntu24.04-x86_64
+   module load hwloc/2.11.2-gcc-13.3.0-o7qgalw
+   # numactl@2.0.19%gcc@13.3.0 arch=linux-ubuntu24.04-x86_64
+   module load numactl/2.0.19-gcc-13.3.0-p7sk7en
+   # pmix@6.0.0%gcc@13.3.0 arch=linux-ubuntu24.04-x86_64
+   module load pmix/6.0.0-gcc-13.3.0-gwijn2q
+   # openmpi@5.0.6%gcc@13.3.0 arch=linux-ubuntu24.04-x86_64
+   module load openmpi/5.0.6-gcc-13.3.0-fjv7c7n
+
+The output can be sourced directly using `process substitution <http://tldp.org/LDP/abs/html/process-sub.html>`_:
+
+.. code-block:: console
+
+   $ source <( spack module tcl loads --dependencies <spec> )
+
+
+.. index:: module prefix
+
+Module Prefixes
+^^^^^^^^^^^^^^^
+
+On some systems, modules are automatically prefixed with a string.
+Use ``--prefix`` to tell ``spack module tcl loads`` about it.
+For example, on a system where modules are prefixed with the architecture string, without ``--prefix`` the generated ``module load`` statement will not match the actual module name:
+
+.. code-block:: console
+
+   $ module avail
+   linux-SuSE11-x86_64/antlr/2.7.7-gcc-5.3.0-bdpl46y
+
+   $ spack module tcl loads antlr
+   # antlr@2.7.7%gcc@5.3.0~csharp+cxx~java~python arch=linux-SuSE11-x86_64
+   module load antlr/2.7.7-gcc-5.3.0-bdpl46y
+
+   $ spack module tcl loads --prefix linux-SuSE11-x86_64/ antlr
+   # antlr@2.7.7%gcc@5.3.0~csharp+cxx~java~python arch=linux-SuSE11-x86_64
+   module load linux-SuSE11-x86_64/antlr/2.7.7-gcc-5.3.0-bdpl46y
+
+The same ``--prefix`` option is available for ``spack module lmod loads``.

@@ -1,0 +1,3761 @@
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
+#
+# SPDX-License-Identifier: (Apache-2.0 OR MIT)
+import collections
+import collections.abc
+import enum
+import functools
+import gzip
+import itertools
+import json
+import os
+import pathlib
+import pprint
+import random
+import re
+import sys
+import time
+import warnings
+import zlib
+from typing import (
+    IO,
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    Iterable,
+    Iterator,
+    List,
+    MutableSequence,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Type,
+    Union,
+)
+
+import spack.vendor.archspec.cpu
+
+import spack
+import spack.caches
+import spack.compilers.config
+import spack.compilers.flags
+import spack.config
+import spack.deprecation
+import spack.deptypes as dt
+import spack.error
+import spack.externals_config
+import spack.hash_lookup
+import spack.package_base
+import spack.package_prefs
+import spack.platforms
+import spack.repo
+import spack.solver.splicing
+import spack.spec
+import spack.traverse
+import spack.util.crypto
+import spack.util.filesystem as fs
+import spack.util.hash
+import spack.util.lang
+import spack.util.module_cmd as md
+import spack.util.timer
+import spack.variant as vt
+import spack.version as vn
+import spack.version.git_ref_lookup
+from spack import traverse
+from spack.active_environment import active_environment
+from spack.compilers.libraries import CompilerPropertyDetector, FileCompilerCache
+from spack.spec import EMPTY_SPEC
+from spack.util import tty
+from spack.util.lang import elide_list
+
+from .clauses import SpecClauseGenerator
+from .compat import default_clingo_control, make_error_control, symbol_name, symbol_string
+from .core import (
+    AspFunction,
+    AspVar,
+    NodeFlag,
+    NodeId,
+    QuotedStrings,
+    SourceContext,
+    asp_argument,
+    fn,
+    quote,
+    quote_once,
+)
+from .error import (
+    InternalConcretizerError,
+    InvalidDependencyError,
+    InvalidSpliceError,
+    InvalidVersionError,
+    OutputDoesNotSatisfyInputError,
+    SolverError,
+    UnsatisfiableSpecError,
+)
+from .input_analysis import create_counter, create_graph_analyzer
+from .requirements import RequirementKind, RequirementOrigin, RequirementParser, RequirementRule
+from .result import Answer, Result, SpecDict, build_criteria_names
+from .reuse import ReusableSpecsSelector, SpecFiltersFactory
+from .runtimes import COMPILER_WRAPPER_LANGUAGES, RuntimePropertyRecorder
+from .versions import Provenance
+
+if TYPE_CHECKING:
+    import spack.concretize
+    import spack.context
+
+    # Imported lazily to avoid re-introducing a runtime spack.store dependency; type-only.
+    import spack.store
+
+
+TransformFunction = Callable[[str, spack.spec.Spec, List[AspFunction]], List[AspFunction]]
+
+
+class OutputConfiguration(NamedTuple):
+    """Data class that contains configuration on what a clingo solve should output."""
+
+    #: Print out coarse timers for different solve phases
+    timers: bool
+    #: Whether to output Clingo's internal solver statistics
+    stats: bool
+    #: Optional output stream for the generated ASP program
+    out: Optional[IO[str]]
+    #: If True, stop after setup and don't solve
+    setup_only: bool
+
+
+#: Default output configuration for a solve
+DEFAULT_OUTPUT_CONFIGURATION = OutputConfiguration(
+    timers=False, stats=False, out=None, setup_only=False
+)
+
+
+SpliceDict = Dict[spack.spec.Spec, List[spack.solver.splicing.Splice]]
+
+
+def intermediate_repr(sym):
+    """Returns an intermediate representation of clingo models for Spack's spec builder.
+
+    Currently, transforms symbols from clingo models either to strings or to NodeId objects.
+
+    Returns:
+        This will turn a ``clingo.Symbol`` into a string or NodeId, or a sequence of
+        ``clingo.Symbol`` objects into a tuple of those objects.
+    """
+    if isinstance(sym, (list, tuple)):
+        return tuple(intermediate_repr(a) for a in sym)
+
+    name = symbol_name(sym)
+    if name == "node":
+        return NodeId(
+            id=intermediate_repr(sym.arguments[0]), pkg=intermediate_repr(sym.arguments[1])
+        )
+    if name == "node_flag":
+        return NodeFlag(
+            flag_type=intermediate_repr(sym.arguments[0]),
+            flag=intermediate_repr(sym.arguments[1]),
+            flag_group=intermediate_repr(sym.arguments[2]),
+            source=intermediate_repr(sym.arguments[3]),
+        )
+    return symbol_string(sym)
+
+
+#: Signatures of atoms needed for error causation. They are not shown in display.lp, since
+#: turning hundreds of thousands of them into Python objects for every model is slow. Instead,
+#: the true ones are collected only for models with errors.
+DIAGNOSTIC_SIGNATURES = (
+    ("condition_reason", 2),
+    ("pkg_fact", 2),
+    ("condition_holds", 2),
+    ("imposed_constraint", 3),
+    ("imposed_constraint", 4),
+    ("imposed_constraint", 5),
+    ("imposed_constraint", 6),
+    ("condition_requirement", 3),
+    ("condition_requirement", 4),
+    ("condition_requirement", 5),
+    ("condition_requirement", 6),
+    ("node_has_variant", 3),
+    ("build", 1),
+    ("external", 1),
+    ("trigger_and_effect", 3),
+    ("unification_set", 2),
+    ("provider", 2),
+    ("condition_nodes", 2),
+    ("trigger_node", 3),
+    ("imposed_nodes", 2),
+    ("variant_single_value", 2),
+    ("has_provider", 1),
+)
+
+
+def extract_args(model, predicate_name):
+    """Extract the arguments to predicates with the provided name from a model.
+
+    Pull out all the predicates with name ``predicate_name`` from the model, and
+    return their intermediate representation.
+    """
+    return [
+        intermediate_repr(sym.arguments) for sym in model if symbol_name(sym) == predicate_name
+    ]
+
+
+def specify(spec):
+    if isinstance(spec, spack.spec.Spec):
+        return spec
+    return spack.spec.Spec(spec)
+
+
+# Caching because the returned function id is used as a cache key
+@functools.lru_cache(maxsize=None)
+def remove_facts(*to_be_removed: str) -> TransformFunction:
+    """Returns a transformation function that removes facts from the input list of facts."""
+
+    def _remove(name: str, spec: spack.spec.Spec, facts: List[AspFunction]) -> List[AspFunction]:
+        return [x for x in facts if x.args[0] not in to_be_removed]
+
+    return _remove
+
+
+def identity_for_facts(
+    name: str, spec: spack.spec.Spec, facts: List[AspFunction]
+) -> List[AspFunction]:
+    return facts
+
+
+# Caching because the returned function id is used as a cache key
+@functools.lru_cache(maxsize=None)
+def dependency_holds(
+    *, dependency_flags: dt.DepFlag, pkg_cls: Type[spack.package_base.PackageBase]
+) -> TransformFunction:
+    def _transform_fn(
+        name: str, input_spec: spack.spec.Spec, requirements: List[AspFunction]
+    ) -> List[AspFunction]:
+        result = remove_facts("node", "virtual_node")(name, input_spec, requirements) + [
+            fn.attr("dependency_holds", pkg_cls.name, name, dt.flag_to_string(t))
+            for t in dt.ALL_FLAGS
+            if t & dependency_flags
+        ]
+        if name not in pkg_cls.extendees:
+            return result
+        return result + [fn.attr("extends", pkg_cls.name, name)]
+
+    return _transform_fn
+
+
+def dag_closure_by_deptype(
+    name: str, spec: spack.spec.Spec, facts: List[AspFunction]
+) -> List[AspFunction]:
+    edges = spec.edges_to_dependencies()
+    # Compute the "link" transitive closure with `when: root ^[deptypes=link] <this_pkg>`
+    if len(edges) == 1:
+        edge = edges[0]
+        if not edge.direct and edge.depflag == dt.LINK | dt.RUN:
+            root, leaf = edge.parent.name, edge.spec.name
+            return [fn.attr("closure", root, leaf, "linkrun")]
+    return facts
+
+
+def c_compiler_runs(detector: CompilerPropertyDetector) -> bool:
+    return detector.compiler_verbose_output() is not None
+
+
+def extend_flag_list(flag_list: MutableSequence[str], new_flags: Sequence[str]) -> None:
+    """Extend a list of flags, preserving order and precedence.
+
+    Add new_flags at the end of flag_list.  If any flags in new_flags are
+    already in flag_list, they are moved to the end so that they take
+    higher precedence on the compile line.
+
+    """
+    for flag in new_flags:
+        if flag in flag_list:
+            flag_list.remove(flag)
+        flag_list.append(flag)
+
+
+def _reorder_flags(flag_list: List[spack.spec.CompilerFlag]) -> List[spack.spec.CompilerFlag]:
+    """Reorder a list of flags to ensure that the order matches that of the flag group."""
+    if not flag_list:
+        return []
+
+    if len({x.flag_group for x in flag_list}) != 1 or len({x.source for x in flag_list}) != 1:
+        raise InternalConcretizerError(
+            "internal solver error: cannot reorder compiler flags for concretized specs. "
+            "Please report a bug at https://github.com/spack/spack/issues"
+        )
+
+    flag_group = flag_list[0].flag_group
+    flag_source = flag_list[0].source
+    flag_propagate = flag_list[0].propagate
+    # Once we have the flag_group, no need to iterate over the flag_list because the
+    # group represents all of them
+    return [
+        spack.spec.CompilerFlag(
+            flag, propagate=flag_propagate, flag_group=flag_group, source=flag_source
+        )
+        for flag, propagate in spack.compilers.flags.tokenize_flags(
+            flag_group, propagate=flag_propagate
+        )
+    ]
+
+
+class ConcretizationCache:
+    """Store for the answers and statistics of clingo solves
+
+    Serializes the answer of a solve and its statistics to json, and stores them at a given
+    endpoint in a cache keyed by the hash of the asp problem and the involved control files.
+    """
+
+    # Used to version cache files. Bump this when the cache format changes.
+    VERSION = 2
+
+    def __init__(self, root: str, entry_limit: int = 1000):
+        """
+        Args:
+            root: absolute path the cache is rooted at.
+            entry_limit: number of entries to keep when pruning the cache
+        """
+        self.entry_limit = entry_limit
+        # cache is versioned so that we can easily upgrade it over time
+        self.root = pathlib.Path(root) / f"v{ConcretizationCache.VERSION}"
+
+    def cleanup(self):
+        """Prunes the concretization cache according to configured entry
+        count limits. Cleanup is done in LRU ordering."""
+        try:
+            entries = list(self.cache_entries())
+        except FileNotFoundError:
+            return
+
+        if len(entries) <= self.entry_limit:
+            return
+
+        # collect stat info for mod time about all entries
+        removal_queue = []
+        for entry in entries:
+            try:
+                # mtime will always be time of last use as we update it after
+                # each read and obviously after each write
+                removal_queue.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
+            except FileNotFoundError:
+                # don't need to cleanup the file, it's not there!
+                pass
+
+        removal_queue.sort()  # sort items for removal, ascending, so oldest first
+
+        # Try to remove the oldest half of the cache.
+        for _, path in removal_queue[: self.entry_limit // 2]:
+            self._remove_entry(pathlib.Path(path))
+
+    def cache_entries(self) -> Iterator["os.DirEntry"]:
+        """Yield a ``DirEntry`` for every entry in the cache.
+
+        Raises ``FileNotFoundError`` if the cache root doesn't exist.
+        """
+        with os.scandir(self.root) as it:
+            for entry in it:
+                # skip dotfiles and old-style directory entries
+                if not entry.name.startswith(".") and entry.is_file():
+                    yield entry
+
+    def _prefix_digest(self, problem: str) -> str:
+        """Return the first two characters of, and the full, sha256 of the given asp problem"""
+        return spack.util.hash.b32_hash(problem)
+
+    @staticmethod
+    def _remove_entry(cache_path: pathlib.Path) -> None:
+        """Remove a corrupt or outdated cache entry, ignoring errors if it's already gone."""
+        try:
+            cache_path.unlink()
+        except OSError as e:
+            tty.debug(f"Error removing entry: {e}")
+
+    def _cache_path_from_problem(self, problem: str) -> pathlib.Path:
+        """Returns a Path object representing the path to the cache
+        entry for the given problem where the problem is the sha256 of the given asp problem"""
+        prefix = self._prefix_digest(problem)
+        return self.root / prefix
+
+    @staticmethod
+    def _write_entry(cache_path: pathlib.Path, cache_dict: dict) -> None:
+        """Write ``cache_dict`` to ``cache_path`` as gzipped JSON, atomically."""
+        with fs.write_tmp_and_move(str(cache_path), mode="wb") as f:
+            with gzip.open(f, "wt", encoding="utf-8", compresslevel=6) as gz:
+                json.dump(cache_dict, gz)
+
+    def store(self, problem: str, answer: Answer, statistics: Any) -> None:
+        """Creates entry in concretization cache for problem if none exists,
+        storing the answer of the solve and its statistics as serialized json
+        in a single file.
+
+        Hash membership is computed based on the sha256 of the provided asp
+        problem.
+        """
+        cache_path = self._cache_path_from_problem(problem)
+        cache_dict = {
+            "_meta": {"version": ConcretizationCache.VERSION},
+            "answer": answer.to_dict(),
+            "statistics": statistics,
+        }
+
+        # Entry and directory permissions follow the user's umask, so directory setup
+        # (and things like setgid and default ACLs) determines who can share the cache.
+        # The whole store is best-effort: failures (e.g. a shared cache another user
+        # owns and we can only read) must not block a successful concretization.
+        try:
+            try:
+                self._write_entry(cache_path, cache_dict)
+            except FileNotFoundError:  # missing cache root; create it and retry once
+                self.root.mkdir(parents=True, exist_ok=True)
+                self._write_entry(cache_path, cache_dict)
+        except OSError as e:
+            tty.debug(f"Failed to store concretization cache entry {cache_path}: {e}")
+            return
+
+        # Only a newly stored entry can push the cache over its entry limit, so this is the
+        # only place that needs to prune. Listing the entire cache is too expensive to do on
+        # every solve, let alone cache hits.
+        self.cleanup()
+
+    def fetch(self, problem: str) -> Union[Tuple[Answer, Any], Tuple[None, None]]:
+        """Returns the answer and statistics cached for the given problem, or ``(None, None)``
+        if no valid entry was found."""
+        cache_path = self._cache_path_from_problem(problem)
+
+        try:
+            with gzip.open(cache_path, "rb") as f:
+                cache_content = json.loads(f.read().decode("utf-8"))
+        except FileNotFoundError:  # cache miss
+            return None, None
+        except (OSError, EOFError, zlib.error, ValueError) as e:  # corrupt cache entry
+            tty.debug(
+                f"ConcretizationCache.fetch(): force-removing {cache_path} because it is "
+                f"corrupt or truncated: {e}"
+            )
+            self._remove_entry(cache_path)
+            return None, None
+
+        cache_version = cache_content.get("_meta", {}).get("version")
+        if cache_version != ConcretizationCache.VERSION:
+            tty.debug(
+                f"ConcretizationCache.fetch(): force-removing {cache_path} because it is "
+                "in an outdated format."
+            )
+            self._remove_entry(cache_path)
+            return None, None
+
+        try:
+            answer = Answer.from_dict(cache_content["answer"])
+        except (KeyError, TypeError, ValueError) as e:
+            tty.debug(
+                f"ConcretizationCache.fetch(): force-removing {cache_path}. "
+                f"Valid JSON but the answer is missing or malformed: {e}"
+            )
+            self._remove_entry(cache_path)
+            return None, None
+
+        # Update mod/access time for use w/ LRU cleanup. Best-effort: in a shared
+        # cache, readers may not be able to touch entries written by another user.
+        try:
+            os.utime(cache_path)
+        except OSError as e:
+            tty.debug(f"Failed to update LRU time for {cache_path}: {e}")
+        return answer, cache_content.get("statistics")
+
+
+def _is_checksummed_git_version(v):
+    return isinstance(v, vn.GitVersion) and v.is_commit
+
+
+def _is_checksummed_version(version_info: Tuple[vn.ConcreteVersion, dict]):
+    """Returns true iff the version is not a moving target"""
+    version, info = version_info
+    if isinstance(version, vn.StandardVersion):
+        if any(h in info for h in spack.util.crypto.hashes.keys()) or "checksum" in info:
+            return True
+        return "commit" in info and len(info["commit"]) == 40
+    return _is_checksummed_git_version(version)
+
+
+def _spec_with_default_name(spec_str, name):
+    """Return a spec with a default name if none is provided, used for requirement specs"""
+    spec = spack.spec.Spec(spec_str)
+    if not spec.name:
+        spec.name = name
+    return spec
+
+
+class ErrorHandler:
+    def __init__(
+        self,
+        model,
+        input_specs: List[spack.spec.Spec],
+        refused_deprecations: List[spack.deprecation.Violation],
+    ):
+        self.model = model
+        self.input_specs = input_specs
+        self.full_model = None
+        self.refused_deprecations = refused_deprecations
+
+    def multiple_values_error(self, attribute, pkg):
+        return f'Cannot select a single "{attribute}" for package "{pkg}"'
+
+    def no_value_error(self, attribute, pkg):
+        return f'Cannot select a single "{attribute}" for package "{pkg}"'
+
+    def deprecated_error(self, pkg, deprecation_id, labels: Tuple[str, ...]) -> str:
+        constraint, entry = self.refused_deprecations[int(deprecation_id)]
+        refused = entry._replace(labels=tuple(x for x in entry.labels if x in labels))
+        spec_str = spack.deprecation.deprecated_spec_str(pkg, constraint)
+        attributes = spack.deprecation.deprecation_attributes_str(refused)
+        text = (
+            f"'{spec_str}': deprecated spec is not allowed ({attributes}).\n        You can use "
+            f"the 'packages:{pkg}:deprecation:allow' configuration key to make an exception."
+        )
+        return f"{text}; {entry.msg}" if entry.msg else text
+
+    def _get_cause_tree(
+        self,
+        cause: Tuple[str, str],
+        conditions: Dict[str, str],
+        condition_causes: List[Tuple[Tuple[str, str], Tuple[str, str]]],
+        seen: Set,
+        indent: str = "        ",
+    ) -> List[str]:
+        """
+        Implementation of recursion for self.get_cause_tree. Much of this operates on tuples
+        (condition_id, set_id) in which the latter idea means that the condition represented by
+        the former held in the condition set represented by the latter.
+        """
+        seen.add(cause)
+        parents = [c for e, c in condition_causes if e == cause and c not in seen]
+        local = f"required because {conditions[cause[0]]} "
+
+        return [indent + local] + [
+            c
+            for parent in parents
+            for c in self._get_cause_tree(
+                parent, conditions, condition_causes, seen, indent=indent + "  "
+            )
+        ]
+
+    def get_cause_tree(self, cause: Tuple[str, str]) -> List[str]:
+        """
+        Get the cause tree associated with the given cause.
+
+        Arguments:
+            cause: The root cause of the tree (final condition)
+
+        Returns:
+            A list of strings describing the causes, formatted to display tree structure.
+        """
+        conditions: Dict[str, str] = dict(extract_args(self.full_model, "condition_reason"))
+        condition_causes: List[Tuple[Tuple[str, str], Tuple[str, str]]] = [
+            ((Effect, EID), (Cause, CID))
+            for Effect, EID, Cause, CID in extract_args(self.full_model, "condition_cause")
+        ]
+        return self._get_cause_tree(cause, conditions, condition_causes, set())
+
+    def handle_error(self, msg, *args):
+        """Handle an error state derived by the solver."""
+        if msg == "multiple_values_error":
+            return self.multiple_values_error(*args)
+
+        if msg == "no_value_error":
+            return self.no_value_error(*args)
+
+        if msg == "deprecated_error":
+            return self.deprecated_error(*args)
+
+        try:
+            idx = args.index("startcauses")
+        except ValueError:
+            msg_args = args
+            causes = []
+        else:
+            msg_args = args[:idx]
+            cause_args = args[idx + 1 :]
+            cause_args_conditions = cause_args[::2]
+            cause_args_ids = cause_args[1::2]
+            causes = list(zip(cause_args_conditions, cause_args_ids))
+
+        msg = msg.format(*msg_args)
+
+        # For variant formatting, we sometimes have to construct specs
+        # to format values properly. Find/replace all occurrences of
+        # Spec(...) with the string representation of the spec mentioned
+        specs_to_construct = re.findall(r"Spec\(([^)]*)\)", msg)
+        for spec_str in specs_to_construct:
+            msg = msg.replace(f"Spec({spec_str})", str(spack.spec.Spec(spec_str)))
+
+        for cause in set(causes):
+            for c in self.get_cause_tree(cause):
+                msg += f"\n{c}"
+
+        return msg
+
+    def error_messages(self, error_args) -> List[str]:
+        """Convert ``error()`` args from a solver model into error message strings."""
+        errors = sorted(
+            [
+                (int(priority), msg, args)
+                for priority, msg, *args in _merge_deprecated_errors(error_args)
+            ],
+            reverse=True,
+        )
+        try:
+            return [self.handle_error(msg, *args) for (_, msg, args) in errors]
+        except Exception as e:
+            msg = (
+                f"unexpected error during concretization [{e}]. "
+                f"Please report a bug at https://github.com/spack/spack/issues"
+            )
+            raise spack.error.SpackError(msg) from e
+
+    @staticmethod
+    def _numbered(messages: List[str], start: int = 1) -> str:
+        return "\n".join(
+            f"    {number:2}. {msg}" for number, msg in enumerate(messages, start=start)
+        )
+
+    def raise_if_errors(self):
+        initial_error_args = extract_args(self.model, "error")
+        if not initial_error_args:
+            return
+
+        # Print initial error message before starting secondary solve for causal trees
+        input_specs = ", ".join(elide_list([f"`{s}`" for s in self.input_specs], 5))
+        header = f"failed to concretize {input_specs} for the following reasons:"
+        initial_messages = self.error_messages(initial_error_args)
+        tty.error(
+            header,
+            self._numbered(initial_messages),
+            "Analyzing the cause of the failure, this may take a moment...",
+        )
+
+        error_causation = make_error_control()
+
+        parent_dir = pathlib.Path(__file__).parent
+        errors_lp = parent_dir / "error_messages.lp"
+
+        def on_model(model):
+            self.full_model = model.symbols(shown=True, terms=True)
+
+        with error_causation.backend() as backend:
+            for atom in self.model:
+                atom_id = backend.add_atom(atom)
+                backend.add_rule([atom_id], [], choice=False)
+
+            error_causation.load(str(errors_lp))
+            error_causation.ground([("base", []), ("error_messages", [])])
+            _ = error_causation.solve(on_model=on_model)
+
+        # No choices so there will be only one model
+        error_args = extract_args(self.full_model, "error")
+        final_messages = self.error_messages(error_args)
+
+        # Print only the messages that were not part of the initial report, continuing
+        # its numbering
+        already_printed = set(initial_messages)
+        new_messages = [m for m in final_messages if m not in already_printed]
+        if new_messages:
+            tty.error(self._numbered(new_messages, start=len(initial_messages) + 1))
+        else:
+            tty.msg("No additional error causes discovered")
+
+        # The exception carries the full report so that it is self-contained for callers,
+        # but is marked as printed so the top-level handler does not print it again.
+        error = UnsatisfiableSpecError(f"{header}\n{self._numbered(final_messages)}")
+        error.printed = True
+        raise error
+
+
+def _merge_deprecated_errors(error_args):
+    """Replace the ``deprecated_error`` terms, one per unfixed label of a directive, with one term
+    per directive that holds the tuple of its unfixed labels.
+    """
+    result = []
+    unfixed_labels: Dict[tuple, List[str]] = collections.defaultdict(list)
+    for priority, msg, *args in error_args:
+        if msg != "deprecated_error":
+            result.append((priority, msg, *args))
+            continue
+        pkg, deprecation_id, *label = args
+        unfixed_labels[(priority, pkg, deprecation_id)].extend(label)
+    for (priority, pkg, deprecation_id), labels in unfixed_labels.items():
+        result.append((priority, "deprecated_error", pkg, deprecation_id, tuple(labels)))
+    return result
+
+
+def _raise_if_no_compiler_is_available(setup: "SpackSolverSetup") -> None:
+    needs_compiler = any(x in setup.possible_virtuals for x in ("c", "cxx", "fortran"))
+    if needs_compiler and not setup.possible_compilers:
+        raise spack.compilers.config.NoAvailableCompilerError(
+            "no compiler configured, and Spack cannot find working compilers in PATH, in the "
+            "store, or among the specs that can be reused"
+        )
+
+
+def _strip_asp_problem(asp_problem: Iterable[str]) -> List[str]:
+    """Remove empty lines from an ASP program."""
+    return [stmt for stmt in asp_problem if stmt]
+
+
+def _make_cache_key(asp_problem: str, control_file_paths: List[str]) -> str:
+    """Make a key for fetching a solve from the concretization cache.
+
+    A key comprises the entire input to clingo, i.e., the problem instance plus the
+    control files.  The problem instance is assumed to already be sorted and stripped.
+
+    Changes to the control files always invalidate the cache.
+
+    Arguments:
+        asp_problem: pre-processed string representation of the ASP problem instance
+        control_file_paths: list of paths to control files we'll send to clingo
+    """
+    components = [asp_problem]
+    for path in control_file_paths:
+        with open(path, "r", encoding="utf-8") as f:
+            components.append(f.read())
+    return "\n".join(components)
+
+
+class PyclingoDriver:
+    def __init__(self, conc_cache: Optional[ConcretizationCache] = None) -> None:
+        """Driver for the Python clingo interface.
+
+        Args:
+            conc_cache: concretization cache
+        """
+        # This attribute will be reset at each call to solve
+        self.control: Any = None  # TODO: fix typing of dynamic clingo import
+        self._conc_cache = conc_cache
+
+    def _control_file_paths(self, control_files: List[str]) -> List[str]:
+        """Get absolute paths based on relative paths of control files.
+
+        Right now the control files just live next to this file in the Spack tree.
+        """
+        parent_dir = os.path.dirname(__file__)
+        return [os.path.join(parent_dir, rel_path) for rel_path in control_files]
+
+    def _diagnostic_atoms(self) -> List[Tuple[int, Any]]:
+        """Return ``(literal, symbol)`` for every grounded atom that error causation needs."""
+        return [
+            (atom.literal, atom.symbol)
+            for name, arity in DIAGNOSTIC_SIGNATURES
+            for atom in self.control.symbolic_atoms.by_signature(name, arity)
+        ]
+
+    def _run_clingo(
+        self,
+        specs: List[spack.spec.Spec],
+        setup: "SpackSolverSetup",
+        problem_str: str,
+        control_file_paths: List[str],
+        timer: spack.util.timer.Timer,
+    ) -> Answer:
+        """Actually run clingo and return the best model.
+
+        This is the core solve logic once the setup is done and once we know we can't
+        fetch an answer from cache. See ``solve()`` for caching and setup logic.
+
+        Raises:
+            SolverError: if the problem is unsatisfiable
+            UnsatisfiableSpecError: if the best model has errors
+        """
+        # We could just take the cache_key and add it to clingo (since it is the
+        # full problem representation), but we load control files separately as it
+        # makes clingo give us better, file-aware error messages.
+        with timer.measure("load"):
+            # Add the problem instance
+            self.control.add("base", [], problem_str)
+            # Load additinoal files
+            for path in control_file_paths:
+                self.control.load(path)
+
+        # Grounding is the first step in the solve -- it turns our facts
+        # and first-order logic rules into propositional logic.
+        with timer.measure("ground"):
+            self.control.ground([("base", [])])
+
+        # With a grounded program, we can run the solve.
+        models = []  # stable models if things go well
+        diagnostics: Optional[List[Tuple[int, Any]]] = None
+
+        def on_model(model):
+            nonlocal diagnostics
+            symbols = model.symbols(shown=True, terms=True)
+            # Error causation needs atoms that are too many to show for every model, so add the
+            # true ones only to models with errors.
+            if any(symbol_name(sym) == "error" for sym in symbols):
+                if diagnostics is None:
+                    diagnostics = self._diagnostic_atoms()
+                symbols = [*symbols, *(sym for lit, sym in diagnostics if model.is_true(lit))]
+            models.append((model.cost, symbols))
+
+        timer.start("solve")
+        # A timeout of 0 means no timeout
+        time_limit = setup.context.config.get("concretizer:timeout", 0)
+        timeout_end = time.monotonic() + time_limit if time_limit > 0 else float("inf")
+        error_on_timeout = setup.context.config.get("concretizer:error_on_timeout", True)
+        with self.control.solve(on_model=on_model, async_=True) as handle:
+            # Allow handling of interrupts every second.
+            #
+            # pyclingo's `SolveHandle` blocks the calling thread for the duration of each
+            # `.wait()` call. Python also requires that signal handlers must be handled in
+            # the main thread, so any `KeyboardInterrupt` is postponed until after the
+            # `.wait()` call exits the control of pyclingo.
+            finished = False
+            while not finished and time.monotonic() < timeout_end:
+                finished = handle.wait(1.0)
+
+            if not finished:
+                specs_str = ", ".join(spack.util.lang.elide_list([str(s) for s in specs], 4))
+                header = f"Spack is taking more than {time_limit} seconds to solve for {specs_str}"
+                if error_on_timeout:
+                    raise UnsatisfiableSpecError(f"{header}, stopping concretization")
+                warnings.warn(f"{header}, using the best configuration found so far")
+                handle.cancel()
+
+            solve_result = handle.get()
+        timer.stop("solve")
+
+        best = min(models) if solve_result.satisfiable else None
+        if best is None or extract_args(best[1], "error"):
+            _raise_if_no_compiler_is_available(setup)
+
+        if best is None:
+            raise SolverError(specs[0] if len(specs) == 1 else specs)
+
+        min_cost, best_model = best
+        ErrorHandler(best_model, specs, setup.refused_deprecations).raise_if_errors()
+        return Answer(
+            cost=list(min_cost),
+            attrs=[(name, tuple(rest)) for name, *rest in extract_args(best_model, "attr")],
+            opt_priority=extract_args(best_model, "opt_priority"),
+            nmodels=len(models),
+        )
+
+    @staticmethod
+    def _result_from_answer(
+        answer: Answer,
+        specs: List[spack.spec.Spec],
+        setup: "SpackSolverSetup",
+        timer: spack.util.timer.Timer,
+    ) -> Result:
+        """Builds the specs and criteria of a solve from its best model."""
+        timer.start("construct_specs")
+        builder = SpecBuilder(
+            specs, repo=setup.context.repo, hash_lookup=setup.reusable_and_possible
+        )
+        result = Result(specs, repo=setup.context.repo)
+        result.satisfiable = True
+        # build_specs sorts its argument, so it gets a copy
+        result.answers.append((list(answer.cost), 0, builder.build_specs(list(answer.attrs))))
+        result.criteria = build_criteria_names(answer.cost, answer.opt_priority)
+        result.nmodels = answer.nmodels
+        result.possible_dependencies = setup.pkgs
+        timer.stop("construct_specs")
+        return result
+
+    def solve(
+        self,
+        setup: "SpackSolverSetup",
+        specs: List[spack.spec.Spec],
+        reuse: Optional[List[spack.spec.Spec]] = None,
+        packages_with_externals=None,
+        output: Optional[OutputConfiguration] = None,
+        control: Optional[Any] = None,  # TODO: figure out how to annotate clingo.Control
+    ) -> Tuple[Result, Optional[spack.util.timer.Timer], Optional[Dict]]:
+        """Set up the input and solve for dependencies of ``specs``.
+
+        Arguments:
+            setup: An object to set up the ASP problem.
+            specs: List of ``Spec`` objects to solve for.
+            reuse: list of concrete specs that can be reused
+            output: configuration object to set the output of this solve.
+            control: configuration for the solver. If None, default values will be used
+
+        Return:
+            A tuple of the solve result, the timer for the different phases of the
+            solve, and the internal statistics from clingo.
+        """
+        output = output or DEFAULT_OUTPUT_CONFIGURATION
+        timer = spack.util.timer.Timer()
+
+        # ensure core deps are present on Windows
+        # needs to modify active config scope, so cannot be run within
+        # bootstrap config scope
+        if sys.platform == "win32":
+            from spack.bootstrap import ensure_winsdk_external_or_raise
+
+            ensure_winsdk_external_or_raise()
+
+        # assemble a list of the control files needed for this problem. Some are conditionally
+        # included depending on what features we're using in the solve.
+        control_files = ["concretize.lp", "heuristic.lp", "display.lp", "direct_dependency.lp"]
+        if not setup.concretize_everything:
+            control_files.append("when_possible.lp")
+        if spack.platforms.using_libc_compatibility():
+            control_files.append("libc_compatibility.lp")
+        else:
+            control_files.append("os_compatibility.lp")
+        if setup.enable_splicing:
+            control_files.append("splices.lp")
+
+        timer.start("setup")
+        problem_builder = setup.setup(
+            specs, reuse=reuse, packages_with_externals=packages_with_externals
+        )
+        timer.stop("setup")
+
+        timer.start("ordering")
+        # print the original ASP program if requested
+        problem = problem_builder.asp_problem
+        if output.out is not None:
+            output.out.write("\n".join(problem))
+
+        if output.setup_only:
+            return Result(specs, repo=setup.context.repo), None, None
+
+        # strip and order the ASP problem for caching and deterministic solves
+        problem = _strip_asp_problem(problem)
+        if "SPACK_SOLVER_RANDOMIZATION" in os.environ:
+            # shuffling is used in benchmarking to rule out variability due to input ordering
+            random.shuffle(problem)
+        else:
+            problem.sort()
+        problem_str = "\n".join(problem)
+        timer.stop("ordering")
+
+        timer.start("cache-check")
+        use_cache = setup.context.config.get("concretizer:concretization_cache:enable", False)
+        cache = self._conc_cache if use_cache else None
+
+        # load control files to add to the input representation
+        control_file_paths = self._control_file_paths(control_files)
+
+        # try to fetch from the cache; only compute the key if the cache is enabled
+        answer = None
+        cache_key = None
+        if cache:
+            cache_key = _make_cache_key(problem_str, control_file_paths)
+            answer, concretization_stats = cache.fetch(cache_key)
+        timer.stop("cache-check")
+
+        # run the solver, delay import of clingo until after cache miss
+        if answer is None:
+            self.control = control or default_clingo_control()
+            tty.debug("Starting concretizer")
+            answer = self._run_clingo(specs, setup, problem_str, control_file_paths, timer)
+            concretization_stats = self.control.statistics
+            if cache and cache_key is not None:
+                cache.store(cache_key, answer, concretization_stats)
+
+        # specs are built from the answer on every solve, so a cache hit runs the current code
+        result = self._result_from_answer(answer, specs, setup, timer)
+        timer.stop()
+
+        # apply post-concretization transformations
+        for _, _, spec_dict in result.answers:
+            post_process_concretization_result(spec_dict, context=setup.context)
+
+        if result.satisfiable and result.unsolved_specs and setup.concretize_everything:
+            raise OutputDoesNotSatisfyInputError(result.unsolved_specs)
+
+        if output.timers:
+            timer.write_tty()
+            print()
+
+        if output.stats:
+            print("Statistics:")
+            pprint.pprint(concretization_stats)
+
+        return result, timer, concretization_stats
+
+
+class ConcreteSpecsByHash(collections.abc.Mapping):
+    """Mapping containing concrete specs keyed by DAG hash.
+
+    The mapping is ensured to be consistent, i.e. if a spec in the mapping has a dependency with
+    hash X, it is ensured to be the same object in memory as the spec keyed by X.
+    """
+
+    def __init__(self) -> None:
+        self.data: Dict[str, spack.spec.Spec] = {}
+        self.explicit: Set[str] = set()
+        self.selectable: Set[str] = set()
+
+    def __getitem__(self, dag_hash: str) -> spack.spec.Spec:
+        return self.data[dag_hash]
+
+    def explicit_items(self) -> Iterator[Tuple[str, spack.spec.Spec]]:
+        """Iterate on items that have been added explicitly, and not just as a dependency
+        of other nodes.
+        """
+        for h, s in self.items():
+            # We need to make an exception for gcc-runtime, until we can splice it.
+            if h in self.explicit or s.name == "gcc-runtime":
+                yield h, s
+
+    def is_selectable(self, dag_hash: str) -> bool:
+        """Returns True if any node can be matched against this hash, False if the hash is
+        known only because it belongs to the DAG of another selectable spec.
+        """
+        # Same exception as in explicit_items, gcc-runtime is never imposed by its own parent
+        return dag_hash in self.selectable or self.data[dag_hash].name == "gcc-runtime"
+
+    def add(self, spec: spack.spec.Spec, *, selectable: bool = True) -> bool:
+        """Adds a new concrete spec to the mapping. Returns True if the spec was just added,
+        False if the spec was already in the mapping.
+
+        Calling this function marks the spec as added explicitly.
+
+        Args:
+            spec: spec to be added
+            selectable: if True, any node in the solve can be matched against this spec. If
+                False, the spec can only be imposed by a parent that is being reused. Specs
+                added as selectable stay selectable, regardless of later additions.
+
+        Raises:
+            ValueError: if the spec is not concrete
+        """
+        if not spec.concrete:
+            msg = (
+                f"trying to store the non-concrete spec '{spec}' in a container "
+                f"that only accepts concrete"
+            )
+            raise ValueError(msg)
+
+        dag_hash = spec.dag_hash()
+        self.explicit.add(dag_hash)
+        if selectable:
+            self.selectable.add(dag_hash)
+        if dag_hash in self.data:
+            return False
+
+        # Here we need to iterate on the input and rewire the copy.
+        self.data[spec.dag_hash()] = spec.copy(deps=False)
+        nodes_to_reconstruct = [spec]
+
+        while nodes_to_reconstruct:
+            input_parent = nodes_to_reconstruct.pop()
+            container_parent = self.data[input_parent.dag_hash()]
+
+            for edge in input_parent.edges_to_dependencies():
+                input_child = edge.spec
+                container_child = self.data.get(input_child.dag_hash())
+                # Copy children that don't exist yet
+                if container_child is None:
+                    container_child = input_child.copy(deps=False)
+                    self.data[input_child.dag_hash()] = container_child
+                    nodes_to_reconstruct.append(input_child)
+
+                # Rewire edges
+                container_parent.add_dependency_edge(
+                    dependency_spec=container_child, depflag=edge.depflag, virtuals=edge.virtuals
+                )
+        return True
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __iter__(self):
+        return iter(self.data)
+
+
+# types for condition caching in solver setup
+ConditionSpecKey = Tuple[str, Optional[TransformFunction]]
+ConditionIdFunctionPair = Tuple[int, List[AspFunction]]
+ConditionSpecCache = Dict[str, Dict[ConditionSpecKey, ConditionIdFunctionPair]]
+
+
+class ConstraintOrigin(enum.Enum):
+    """Generates identifiers that can be passed into the solver attached
+    to constraints, and then later retrieved to determine the origin of
+    those constraints when ``SpecBuilder`` creates Specs from the solve
+    result.
+    """
+
+    CONDITIONAL_SPEC = 0
+    DEPENDS_ON = 1
+    REQUIRE = 2
+
+    @staticmethod
+    def _SUFFIXES() -> Dict["ConstraintOrigin", str]:
+        return {
+            ConstraintOrigin.CONDITIONAL_SPEC: "_cond",
+            ConstraintOrigin.DEPENDS_ON: "_dep",
+            ConstraintOrigin.REQUIRE: "_req",
+        }
+
+    @staticmethod
+    def append_type_suffix(pkg_id: str, kind: "ConstraintOrigin") -> str:
+        """Given a package identifier and a constraint kind, generate a string ID."""
+        suffix = ConstraintOrigin._SUFFIXES()[kind]
+        return f"{pkg_id}{suffix}"
+
+    @staticmethod
+    def strip_type_suffix(source: str) -> Tuple[int, Optional[str]]:
+        """Take a combined package/type ID generated by
+        ``append_type_suffix``, and extract the package ID and
+        an associated weight.
+        """
+        if not source:
+            return -1, None
+        for kind, suffix in ConstraintOrigin._SUFFIXES().items():
+            if source.endswith(suffix):
+                return kind.value, source[: -len(suffix)]
+        return -1, source
+
+
+class ConditionIdContext(SourceContext):
+    """Derived from a ``ConditionContext``: for clause-sets generated by
+    imposed/required specs, stores an associated transform.
+
+    This is primarily used for tracking whether we are generating clauses
+    in the context of a required spec, or for an imposed spec.
+
+    Is not a subclass of ``ConditionContext`` because it exists in a
+    lower-level context with less information.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.transform: Optional[TransformFunction] = None
+
+
+class ConditionContext(SourceContext):
+    """Tracks context in which a condition (i.e. ``SpackSolverSetup.condition``)
+    is generated (e.g. for a ``depends_on``).
+
+    This may modify the required/imposed specs generated as relevant
+    for the context.
+    """
+
+    def __init__(self):
+        super().__init__()
+        # transformation applied to facts from the required spec. Defaults
+        # to leave facts as they are.
+        self.transform_required: Optional[TransformFunction] = None
+        # transformation applied to facts from the imposed spec. Defaults
+        # to removing "node" and "virtual_node" facts.
+        self.transform_imposed: Optional[TransformFunction] = None
+        # Whether to wrap direct dependency facts as node requirements,
+        # imposed by the parent. If None, the default is used, which is:
+        # - wrap head of rules
+        # - do not wrap body of rules
+        self.wrap_node_requirement: Optional[bool] = None
+
+    def requirement_context(self) -> ConditionIdContext:
+        ctxt = ConditionIdContext()
+        ctxt.source = self.source
+        ctxt.transform = self.transform_required
+        ctxt.wrap_node_requirement = self.wrap_node_requirement
+        return ctxt
+
+    def impose_context(self) -> ConditionIdContext:
+        ctxt = ConditionIdContext()
+        ctxt.source = self.source
+        ctxt.transform = self.transform_imposed
+        ctxt.wrap_node_requirement = self.wrap_node_requirement
+        return ctxt
+
+
+class SpackSolverSetup:
+    """Class to set up and run a Spack concretization solve."""
+
+    gen: "ProblemInstanceBuilder"
+    clauses: "SpecClauseGenerator"
+    possible_versions: Dict[str, Dict[vn.ConcreteVersion, List[Provenance]]]
+
+    def __init__(
+        self,
+        tests: "spack.concretize.TestsType" = False,
+        *,
+        context: "spack.context.SpackContext",
+        deprecation_policy: Optional[spack.deprecation.Policy] = None,
+    ):
+        self.context = context
+        self.compiler_cache = FileCompilerCache(self.context.misc_cache)
+        self.possible_graph = create_graph_analyzer(self.context)
+
+        # these are all initialized in setup()
+        self.requirement_parser = RequirementParser(
+            configuration=self.context.config, repo=self.context.repo
+        )
+        self.possible_virtuals: Set[str] = set()
+
+        # pkg_name -> version -> list of possible origins (package.py, installed, etc.)
+        self.possible_versions = collections.defaultdict(lambda: collections.defaultdict(list))
+        self.versions_from_yaml: Dict[str, List[vn.ConcreteVersion]] = {}
+        self.git_commit_versions: Dict[str, Dict[vn.ConcreteVersion, str]] = (
+            collections.defaultdict(dict)
+        )
+        self.possible_compilers: List[spack.spec.Spec] = []
+        self.rejected_compilers: Set[spack.spec.Spec] = set()
+        self.possible_oses: Set = set()
+        self.default_targets: List = []
+        self.variant_ids_by_def_id: Dict[int, int] = {}
+
+        self.reusable_and_possible: ConcreteSpecsByHash = ConcreteSpecsByHash()
+
+        self._id_counter: Iterator[int] = itertools.count()
+        self._trigger_cache: ConditionSpecCache = collections.defaultdict(dict)
+        self._effect_cache: ConditionSpecCache = collections.defaultdict(dict)
+
+        # Caches to optimize the setup phase of the solver
+        self.target_specs_cache = None
+
+        # whether to add installed/binary hashes to the solve
+        self.tests = tests
+
+        # If False allows for input specs that are not solved
+        self.concretize_everything = True
+
+        # Set during the call to setup
+        self.pkgs: Set[str] = set()
+
+        # The index in this list is the DeprecationID of the logic program
+        self.refused_deprecations: List[spack.deprecation.Violation] = []
+
+        self.pkgs_with_fixable_labels: Set[str] = set()
+
+        # deprecation policy resolved once per solve and reused for every package
+        self.deprecation_policy = deprecation_policy or spack.deprecation.Policy.from_config(
+            self.context.config, repo=self.context.repo, warn_on_legacy=True
+        )
+
+        # list of unique libc specs targeted by compilers (or an educated guess if no compiler)
+
+        # If true, we have to load the code for synthesizing splices
+        self.enable_splicing: bool = self.context.config.get("concretizer:splice:automatic")
+
+    def pkg_version_rules(self, pkg: Type[spack.package_base.PackageBase]) -> None:
+        """Declares known versions, their origins, and their weights."""
+        version_provenance = self.possible_versions[pkg.name]
+        ordered_versions = spack.package_base.sort_by_pkg_preference(
+            self.possible_versions[pkg.name], pkg=pkg
+        )
+        # Account for preferences in packages.yaml, if any
+        if pkg.name in self.versions_from_yaml:
+            ordered_versions = list(
+                spack.util.lang.dedupe(self.versions_from_yaml[pkg.name] + ordered_versions)
+            )
+
+        for weight, declared_version in enumerate(ordered_versions):
+            self.gen.pkg_fact(pkg.name, fn.version_declared(declared_version, weight))
+            for origin in version_provenance[declared_version]:
+                self.gen.pkg_fact(pkg.name, fn.version_origin(declared_version, str(origin)))
+
+        for v in self.possible_versions[pkg.name]:
+            if pkg.needs_commit(v):
+                commit = pkg.version_or_package_attr("commit", v, "")
+                self.git_commit_versions[pkg.name][v] = commit
+
+    def conflict_rules(self, pkg):
+        for when_spec, conflict_specs in pkg.conflicts.items():
+            when_spec_msg = f"conflict constraint {when_spec}"
+            when_spec_id = self.condition(when_spec, required_name=pkg.name, msg=when_spec_msg)
+            when_spec_str = str(when_spec)
+
+            for conflict_spec, conflict_msg in conflict_specs:
+                conflict_spec_str = str(conflict_spec)
+                if conflict_msg is None:
+                    conflict_msg = f"{pkg.name}: "
+                    if not when_spec_str:
+                        conflict_msg += f"conflicts with '{conflict_spec_str}'"
+                    else:
+                        conflict_msg += f"'{conflict_spec_str}' conflicts with '{when_spec_str}'"
+
+                if not conflict_spec_str:
+                    conflict_spec_msg = f"conflict is triggered when {pkg.name}"
+                else:
+                    conflict_spec_msg = f"conflict is triggered when {conflict_spec_str}"
+
+                conflict_spec_id = self.condition(
+                    conflict_spec,
+                    required_name=conflict_spec.name or pkg.name,
+                    msg=conflict_spec_msg,
+                )
+                self.gen.pkg_fact(
+                    pkg.name, fn.conflict(conflict_spec_id, when_spec_id, conflict_msg)
+                )
+                self.gen.newline()
+
+    def deprecation_rules(self, pkg):
+        """Emit facts for the deprecated() directives on pkg that the policy does not allow."""
+        for constraint_spec, all_entries in pkg.deprecations.items():
+            refused = (self.deprecation_policy.refused(pkg.name, x) for x in all_entries)
+            entries = [x for x in refused if x is not None]
+            if not entries:
+                continue
+
+            constraint_str = str(constraint_spec)
+            msg = f"deprecated constraint {constraint_str or pkg.name}"
+            condition_id = self.condition(constraint_spec, required_name=pkg.name, msg=msg)
+            for entry in entries:
+                deprecation_id = len(self.refused_deprecations)
+                self.refused_deprecations.append(
+                    spack.deprecation.Violation(constraint_spec, entry)
+                )
+                self.gen.pkg_fact(pkg.name, fn.deprecation_directive(deprecation_id, condition_id))
+                if spack.deprecation.can_be_fixed(entry.labels):
+                    self.pkgs_with_fixable_labels.add(pkg.name)
+                for label in entry.labels:
+                    self.gen.pkg_fact(pkg.name, fn.deprecation_label(deprecation_id, label))
+            self.gen.newline()
+
+    def deprecation_fix_rules(self, pkg):
+        """Emit facts for the patches declared by pkg that fix deprecation labels, on pkg itself
+        or on its dependencies.
+        """
+        for when_spec, patch_list in pkg.patches.items():
+            labels = sorted({x for patch in patch_list for x in patch.fixes})
+            if not labels:
+                continue
+            msg = f"{pkg.name} is patched{'' if when_spec == EMPTY_SPEC else f' when {when_spec}'}"
+            condition_id = self.condition(when_spec, required_name=pkg.name, msg=msg)
+            for label in labels:
+                self.gen.pkg_fact(pkg.name, fn.deprecation_fix(condition_id, label))
+            self.gen.newline()
+
+        if not pkg._patches_dependencies:
+            return
+
+        for when_spec, deps_by_name in pkg.dependencies.items():
+            for dep_name, dependency in deps_by_name.items():
+                # Patches on a virtual dependency are never applied to its providers
+                if not dependency.patches or dep_name in self.possible_virtuals:
+                    continue
+
+                parent_id = None
+                for patch_when, patch_list in dependency.patches.items():
+                    labels = sorted({x for patch in patch_list for x in patch.fixes})
+                    if not labels:
+                        continue
+
+                    if parent_id is None:
+                        msg = f"{pkg.name} patches {dep_name}"
+                        parent_id = self.condition(when_spec, required_name=pkg.name, msg=msg)
+
+                    msg = f"{dep_name} is patched by {pkg.name}"
+                    child_id = self.condition(patch_when, required_name=dep_name, msg=msg)
+                    for label in labels:
+                        self.gen.pkg_fact(
+                            pkg.name,
+                            fn.dependency_deprecation_fix(parent_id, dep_name, child_id, label),
+                        )
+                    self.gen.newline()
+
+    def reused_deprecation_fix_facts(self, specs: Iterable[spack.spec.Spec]) -> None:
+        """Emit the deprecation labels fixed by the patches applied to reusable specs, for the
+        packages with a refused label that a patch can fix. Must be called after the package
+        rules are emitted.
+        """
+        labels_by_patches: Dict[tuple, List[str]] = {}
+        for spec in specs:
+            if spec.name not in self.pkgs_with_fixable_labels or "patches" not in spec.variants:
+                continue
+
+            key = (spec.fullname, spec.variants["patches"].value)
+            if key not in labels_by_patches:
+                labels_by_patches[key] = sorted(
+                    spack.deprecation.fixed_labels(spec, repo=self.context.repo)
+                )
+            for label in labels_by_patches[key]:
+                self.gen.fact(fn.reused_deprecation_fix(spec.dag_hash(), label))
+
+    def config_compatible_os(self):
+        """Facts about compatible os's specified in configs"""
+        self.gen.h2("Compatible OS from concretizer config file")
+        os_data = self.context.config.get("concretizer:os_compatible", {})
+        for recent, reusable in os_data.items():
+            for old in reusable:
+                self.gen.fact(fn.os_compatible(recent, old))
+                self.gen.newline()
+
+    def package_requirement_rules(self, pkg):
+        self.emit_facts_from_requirement_rules(self.requirement_parser.rules(pkg))
+
+    def pkg_rules(self, pkg, tests):
+        pkg = self.clauses.pkg_class(pkg)
+
+        # Namespace of the package
+        self.gen.pkg_fact(pkg.name, fn.namespace(pkg.namespace))
+
+        # versions
+        self.pkg_version_rules(pkg)
+        self.gen.newline()
+
+        # variants
+        self.variant_rules(pkg)
+
+        # conflicts
+        self.conflict_rules(pkg)
+
+        # deprecated() directives, and the patches that fix them
+        self.deprecation_rules(pkg)
+        self.deprecation_fix_rules(pkg)
+
+        # virtuals
+        self.package_provider_rules(pkg)
+
+        # dependencies
+        self.package_dependencies_rules(pkg)
+
+        # splices
+        if self.enable_splicing:
+            self.package_splice_rules(pkg)
+
+        self.package_requirement_rules(pkg)
+
+    def trigger_rules(self):
+        """Flushes all the trigger rules collected so far, and clears the cache."""
+        if not self._trigger_cache:
+            return
+
+        self.gen.h2("Trigger conditions")
+        for name, cache in self._trigger_cache.items():
+            for (spec_str, _), (trigger_id, requirements) in cache.items():
+                self.gen.trigger_facts(name, trigger_id, spec_str, requirements)
+        self._trigger_cache.clear()
+
+    def effect_rules(self):
+        """Flushes all the effect rules collected so far, and clears the cache."""
+        if not self._effect_cache:
+            return
+
+        self.gen.h2("Imposed requirements")
+        for name in sorted(self._effect_cache):
+            for (spec_str, _), (effect_id, requirements) in self._effect_cache[name].items():
+                self.gen.effect_facts(name, effect_id, spec_str, requirements)
+        self._effect_cache.clear()
+
+    def define_variant(
+        self,
+        pkg: Type[spack.package_base.PackageBase],
+        name: str,
+        when: spack.spec.Spec,
+        variant_def: vt.Variant,
+    ):
+        pkg_fact = lambda f: self.gen.pkg_fact(pkg.name, f)
+
+        # Every variant id has a unique definition (conditional or unconditional), and
+        # higher variant id definitions take precedence when variants intersect.
+        vid = next(self._id_counter)
+
+        # used to find a variant id from its variant definition (for variant values on specs)
+        self.variant_ids_by_def_id[id(variant_def)] = vid
+
+        if when == EMPTY_SPEC:
+            # unconditional variant
+            pkg_fact(fn.variant_definition(name, vid))
+        else:
+            # conditional variant
+            msg = f"Package {pkg.name} has variant '{name}' when {when}"
+            cond_id = self.condition(when, required_name=pkg.name, msg=msg)
+            pkg_fact(fn.variant_condition(name, vid, cond_id))
+
+        # record type so we can construct the variant when we read it back in
+        self.gen.fact(fn.variant_type(vid, variant_def.variant_type.string))
+
+        if variant_def.sticky:
+            pkg_fact(fn.variant_sticky(vid))
+
+        # Get the default values for this variant definition as a tuple
+        default_values: Tuple[Union[bool, str], ...] = (variant_def.default,)
+        if variant_def.multi:
+            default_values = variant_def.make_default().values
+
+        for val in default_values:
+            pkg_fact(fn.variant_default_value_from_package_py(vid, val))
+
+        # Deal with variants that use validator functions
+        if variant_def.values_defined_by_validator():
+            for penalty, value in enumerate(default_values, 1):
+                pkg_fact(fn.variant_possible_value(vid, value))
+                pkg_fact(fn.variant_penalty(vid, value, penalty))
+            self.gen.newline()
+            return
+
+        values = variant_def.values or default_values
+
+        # If we deal with disjoint sets of values, define the sets
+        if isinstance(values, vt.DisjointSetsOfValues):
+            for sid, s in enumerate(values.sets):
+                for value in s:
+                    pkg_fact(fn.variant_value_from_disjoint_sets(vid, value, sid))
+
+        # Define penalties. Put default values first, otherwise keep the order
+        penalty = 1
+        for v in default_values:
+            pkg_fact(fn.variant_penalty(vid, v, penalty))
+            penalty += 1
+
+        for v in values:
+            if v not in default_values:
+                pkg_fact(fn.variant_penalty(vid, v, penalty))
+                penalty += 1
+
+        # Deal with conditional values
+        for value in values:
+            if not isinstance(value, vt.ConditionalValue):
+                continue
+
+            # make a spec indicating whether the variant has this conditional value
+            variant_has_value = spack.spec.Spec()
+            variant_has_value.variants.set(
+                vt.VariantValue(vt.VariantType.MULTI, name, (value.value,))
+            )
+
+            if value.when:
+                # the conditional value is always "possible", but it imposes its when condition as
+                # a constraint if the conditional value is taken. This may seem backwards, but it
+                # ensures that the conditional can only occur when its condition holds.
+                condition_id = self.condition(
+                    required_spec=variant_has_value,
+                    imposed_spec=value.when,
+                    required_name=pkg.name,
+                    imposed_name=pkg.name,
+                    msg=f"{pkg.name} variant {name} has value '{value.value}' when {value.when}",
+                )
+                pkg_fact(fn.conditional_value_condition(condition_id))
+            else:
+                vstring = f"{name}='{value.value}'"
+
+                # We know the value is never allowed statically (when was None), but we can't just
+                # ignore it b/c it could come in as a possible value and we need a good error msg.
+                # So, it's a conflict -- if the value is somehow used, it'll trigger an error.
+                trigger_id = self.condition(
+                    variant_has_value,
+                    required_name=pkg.name,
+                    msg=f"invalid variant value: {vstring}",
+                )
+                constraint_id = self.condition(
+                    EMPTY_SPEC, required_name=pkg.name, msg="empty (total) conflict constraint"
+                )
+                msg = f"variant value {vstring} is conditionally disabled"
+                pkg_fact(fn.conflict(trigger_id, constraint_id, msg))
+
+        self.gen.newline()
+
+    def define_auto_variant(self, name: str, multi: bool):
+        self.gen.h3(f"Special variant: {name}")
+        vid = next(self._id_counter)
+        self.gen.fact(fn.auto_variant(name, vid))
+        self.gen.fact(
+            fn.variant_type(
+                vid, vt.VariantType.MULTI.value if multi else vt.VariantType.SINGLE.value
+            )
+        )
+
+    def variant_rules(self, pkg: Type[spack.package_base.PackageBase]):
+        for name in pkg.variant_names():
+            self.gen.h3(f"Variant {name} in package {pkg.name}")
+            for when, variant_def in pkg.variant_definitions(name):
+                self.define_variant(pkg, name, when, variant_def)
+
+    def _get_condition_id(
+        self,
+        name: str,
+        cond: spack.spec.Spec,
+        cache: ConditionSpecCache,
+        body: bool,
+        context: ConditionIdContext,
+    ) -> int:
+        """Get the id for one half of a condition (either a trigger or an imposed constraint).
+
+        Construct a key from the condition spec and any associated transformation, and
+        cache the ASP functions that they imply. The saved functions will be output
+        later in ``trigger_rules()`` and ``effect_rules()``.
+
+        Returns:
+            The id of the cached trigger or effect.
+
+        """
+        pkg_cache = cache[name]
+        cond_str = str(cond) if cond.name else f"{name} {cond}"
+        named_cond_key = (cond_str, context.transform)
+
+        result = pkg_cache.get(named_cond_key)
+        if result:
+            return result[0]
+
+        cond_id = next(self._id_counter)
+        requirements = self.clauses.spec_clauses(cond, name=name, body=body, context=context)
+        if context.transform:
+            requirements = context.transform(name, cond, requirements)
+        pkg_cache[named_cond_key] = (cond_id, requirements)
+
+        return cond_id
+
+    def condition(
+        self,
+        required_spec: spack.spec.Spec,
+        imposed_spec: Optional[spack.spec.Spec] = None,
+        *,
+        required_name: Optional[str] = None,
+        imposed_name: Optional[str] = None,
+        msg: Optional[str] = None,
+        context: Optional[ConditionContext] = None,
+    ) -> int:
+        """Generate facts for a dependency or virtual provider condition.
+
+        Arguments:
+            required_spec: the constraints that triggers this condition
+            imposed_spec: the constraints that are imposed when this condition is triggered
+            required_name: name for ``required_spec``
+                (required if required_spec is anonymous, ignored if not)
+            imposed_name: name for ``imposed_spec``
+                (required if imposed_spec is anonymous, ignored if not)
+            msg: description of the condition
+            context: if provided, indicates how to modify the clause-sets for the required/imposed
+                specs based on the type of constraint they are generated for (e.g. ``depends_on``)
+        Returns:
+            int: id of the condition created by this function
+        """
+        required_name = required_spec.name or required_name
+        if not required_name:
+            raise ValueError(f"Must provide a name for anonymous condition: '{required_spec}'")
+
+        if not context:
+            context = ConditionContext()
+            context.transform_imposed = remove_facts("node", "virtual_node")
+
+        # Settle the trigger and the effect before emitting anything: if one of them cannot be
+        # emitted but the exception is handled in the caller, we won't have emitted partial facts.
+        condition_id = next(self._id_counter)
+        trigger_id = self._get_condition_id(
+            required_name,
+            required_spec,
+            cache=self._trigger_cache,
+            body=True,
+            context=context.requirement_context(),
+        )
+
+        effect_id = None
+        if imposed_spec:
+            imposed_name = imposed_spec.name or imposed_name
+            if not imposed_name:
+                raise ValueError(f"Must provide a name for imposed constraint: '{imposed_spec}'")
+
+            effect_id = self._get_condition_id(
+                imposed_name,
+                imposed_spec,
+                cache=self._effect_cache,
+                body=False,
+                context=context.impose_context(),
+            )
+
+        self.gen.condition_facts(required_name, condition_id, trigger_id, msg, effect_id)
+        return condition_id
+
+    def package_provider_rules(self, pkg: Type[spack.package_base.PackageBase]) -> None:
+        for vpkg_name in pkg.provided_virtual_names():
+            if vpkg_name not in self.possible_virtuals:
+                continue
+            self.gen.pkg_fact(pkg.name, fn.possible_provider(vpkg_name))
+
+        for when, provided in pkg.provided.items():
+            for vpkg in sorted(provided):
+                if vpkg.name not in self.possible_virtuals:
+                    continue
+
+                msg = f"{pkg.name} provides {vpkg}{'' if when == EMPTY_SPEC else f' when {when}'}"
+                condition_id = self.condition(when, vpkg, required_name=pkg.name, msg=msg)
+                self.gen.pkg_fact(pkg.name, fn.provider_condition(condition_id, vpkg.name))
+            self.gen.newline()
+
+        for when, sets_of_virtuals in pkg.provided_together.items():
+            condition_id = self.condition(
+                when, required_name=pkg.name, msg="Virtuals are provided together"
+            )
+            for set_id, virtuals_together in enumerate(sorted(sets_of_virtuals)):
+                for name in sorted(virtuals_together):
+                    self.gen.pkg_fact(pkg.name, fn.provided_together(condition_id, set_id, name))
+            self.gen.newline()
+
+    def package_dependencies_rules(self, pkg):
+        """Translate ``depends_on`` directives into ASP logic."""
+        for cond, deps_by_name in pkg.dependencies.items():
+            cond_str = str(cond)
+            cond_str_suffix = f" when {cond_str}" if cond_str else ""
+            for _, dep in deps_by_name.items():
+                depflag = dep.depflag
+                # Skip test dependencies if they're not requested
+                if not self.tests:
+                    depflag &= ~dt.TEST
+
+                # ... or if they are requested only for certain packages
+                elif not isinstance(self.tests, bool) and pkg.name not in self.tests:
+                    depflag &= ~dt.TEST
+
+                # if there are no dependency types to be considered
+                # anymore, don't generate the dependency
+                if not depflag:
+                    continue
+
+                msg = f"{pkg.name} depends on {dep.spec}{cond_str_suffix}"
+                context = ConditionContext()
+                context.source = ConstraintOrigin.append_type_suffix(
+                    pkg.name, ConstraintOrigin.DEPENDS_ON
+                )
+                context.transform_imposed = dependency_holds(dependency_flags=depflag, pkg_cls=pkg)
+                self.condition(cond, dep.spec, required_name=pkg.name, msg=msg, context=context)
+                self.gen.newline()
+
+    def _gen_match_variant_splice_constraints(
+        self,
+        pkg,
+        cond_spec: spack.spec.Spec,
+        splice_spec: spack.spec.Spec,
+        hash_asp_var: "AspVar",
+        splice_node,
+        match_variants: List[str],
+    ):
+        # If there are no variants to match, no constraints are needed
+        variant_constraints = []
+        for i, variant_name in enumerate(match_variants):
+            vari_defs = pkg.variant_definitions(variant_name)
+            # the spliceable config of the package always includes the variant
+            if vari_defs != [] and any(cond_spec.satisfies(s) for (s, _) in vari_defs):
+                variant = vari_defs[0][1]
+                if variant.multi:
+                    continue  # cannot automatically match multi-valued variants
+                value_var = AspVar(f"VariValue{i}")
+                attr_constraint = fn.attr("variant_value", splice_node, variant_name, value_var)
+                hash_attr_constraint = fn.hash_attr(
+                    hash_asp_var, "variant_value", splice_spec.name, variant_name, value_var
+                )
+                variant_constraints.append(attr_constraint)
+                variant_constraints.append(hash_attr_constraint)
+        return variant_constraints
+
+    def package_splice_rules(self, pkg):
+        self.gen.h2("Splice rules")
+        for i, (cond, (spec_to_splice, match_variants)) in enumerate(
+            sorted(pkg.splice_specs.items())
+        ):
+            self.clauses.record_version_constraint(pkg.name, cond.versions)
+            self.clauses.record_version_constraint(spec_to_splice.name, spec_to_splice.versions)
+            hash_var = AspVar("Hash")
+            splice_node = fn.node(AspVar("NID"), pkg.name)
+            when_spec_attrs = [
+                fn.attr(c.args[0], splice_node, *(c.args[2:]))
+                for c in self.clauses.spec_clauses(
+                    cond, name=pkg.name, body=True, required_from=None
+                )
+                if c.args[0] != "node"
+            ]
+            splice_spec_hash_attrs = [
+                fn.hash_attr(hash_var, *(c.args))
+                for c in self.clauses.spec_clauses(spec_to_splice, body=True, required_from=None)
+                if c.args[0] != "node"
+            ]
+            if match_variants is None:
+                variant_constraints = []
+            elif match_variants == "*":
+                filt_match_variants = set()
+                for map in pkg.variants.values():
+                    for k in map:
+                        filt_match_variants.add(k)
+                filt_match_variants = sorted(filt_match_variants)
+                variant_constraints = self._gen_match_variant_splice_constraints(
+                    pkg, cond, spec_to_splice, hash_var, splice_node, filt_match_variants
+                )
+            else:
+                if any(v in cond.variants or v in spec_to_splice.variants for v in match_variants):
+                    raise spack.error.PackageError(
+                        "Overlap between match_variants and explicitly set variants"
+                    )
+                variant_constraints = self._gen_match_variant_splice_constraints(
+                    pkg, cond, spec_to_splice, hash_var, splice_node, match_variants
+                )
+
+            rule_head = fn.abi_splice_conditions_hold(
+                i, splice_node, spec_to_splice.name, hash_var
+            )
+            rule_body_components = (
+                [
+                    # splice_set_fact,
+                    fn.attr("node", splice_node),
+                    fn.installed_hash(spec_to_splice.name, hash_var),
+                ]
+                + when_spec_attrs
+                + splice_spec_hash_attrs
+                + variant_constraints
+            )
+            rule_body = ",\n  ".join(str(r) for r in rule_body_components)
+            rule = f"{rule_head} :-\n  {rule_body}."
+            self.gen.append(rule)
+
+            self.gen.newline()
+
+    def virtual_requirements_and_weights(self):
+        virtual_preferences = self.context.config.get("packages:all:providers", {})
+
+        self.gen.h1("Virtual requirements and weights")
+        for virtual_str in sorted(self.possible_virtuals):
+            self.gen.newline()
+            self.gen.h2(f"Virtual: {virtual_str}")
+            self.gen.fact(fn.virtual(virtual_str))
+
+            rules = self.requirement_parser.rules_from_virtual(virtual_str)
+            if not rules and virtual_str not in virtual_preferences:
+                continue
+
+            required, preferred, removed = [], [], set()
+            for rule in rules:
+                # We don't deal with conditional requirements
+                if rule.condition != EMPTY_SPEC:
+                    continue
+
+                if rule.origin == RequirementOrigin.PREFER_YAML:
+                    preferred.extend(x.name for x in rule.requirements if x.name)
+                elif rule.origin == RequirementOrigin.REQUIRE_YAML:
+                    required.extend(x.name for x in rule.requirements if x.name)
+                elif rule.origin == RequirementOrigin.CONFLICT_YAML:
+                    conflict_spec = rule.requirements[0]
+                    # For conflicts, we take action only if just a name is used
+                    if spack.spec.Spec(conflict_spec.name).satisfies(conflict_spec):
+                        removed.add(conflict_spec.name)
+
+            current_preferences = required + preferred + virtual_preferences.get(virtual_str, [])
+            current_preferences = [x for x in current_preferences if x not in removed]
+            for i, provider in enumerate(spack.util.lang.dedupe(current_preferences)):
+                provider_name = spack.spec.Spec(provider).name
+                self.gen.fact(fn.provider_weight_from_config(virtual_str, provider_name, i))
+            self.gen.newline()
+
+            if rules:
+                self.emit_facts_from_requirement_rules(rules)
+                self.trigger_rules()
+                self.effect_rules()
+
+    def emit_facts_from_requirement_rules(self, rules: List[RequirementRule]):
+        """Generate facts to enforce requirements.
+
+        Args:
+            rules: rules for which we want facts to be emitted
+        """
+        for requirement_grp_id, rule in enumerate(rules):
+            virtual = rule.kind == RequirementKind.VIRTUAL
+
+            pkg_name, policy, requirement_grp = rule.pkg_name, rule.policy, rule.requirements
+            requirement_weight = 0
+            # Propagated preferences have a higher penalty that normal preferences
+            weight_multiplier = 2 if rule.origin == RequirementOrigin.INPUT_SPECS else 1
+            # Write explicitly if a requirement is conditional or not
+            if rule.condition != EMPTY_SPEC:
+                msg = f"activate requirement {requirement_grp_id} if {rule.condition} holds"
+                context = ConditionContext()
+                context.transform_required = dag_closure_by_deptype
+                try:
+                    main_condition_id = self.condition(
+                        rule.condition, required_name=pkg_name, msg=msg, context=context
+                    )
+                except Exception as e:
+                    if rule.kind != RequirementKind.DEFAULT:
+                        raise RuntimeError(
+                            "cannot emit requirements for the solver: " + str(e)
+                        ) from e
+                    continue
+
+                self.gen.fact(
+                    fn.requirement_conditional(pkg_name, requirement_grp_id, main_condition_id)
+                )
+
+            self.gen.fact(fn.requirement_group(pkg_name, requirement_grp_id))
+            self.gen.fact(fn.requirement_policy(pkg_name, requirement_grp_id, policy))
+            if rule.message:
+                self.gen.fact(fn.requirement_message(pkg_name, requirement_grp_id, rule.message))
+            self.gen.newline()
+
+            for input_spec in requirement_grp:
+                spec = spack.hash_lookup.lookup_hash(
+                    spack.spec.Spec(input_spec), context=self.context
+                )
+                if not spec.name:
+                    spec.name = pkg_name
+                spec = self._assign_git_versions(spec)
+
+                when_spec = spec
+                if virtual and spec.name != pkg_name:
+                    when_spec = spack.spec.Spec(f"^[virtuals={pkg_name}] {spec}")
+
+                try:
+                    context = ConditionContext()
+                    context.source = ConstraintOrigin.append_type_suffix(
+                        pkg_name, ConstraintOrigin.REQUIRE
+                    )
+                    context.wrap_node_requirement = True
+                    if not virtual:
+                        context.transform_required = remove_facts("depends_on")
+                        context.transform_imposed = remove_facts(
+                            "node", "virtual_node", "depends_on"
+                        )
+                    # else: for virtuals we want to emit "node" and
+                    # "virtual_node" in imposed specs
+
+                    info_msg = f"{input_spec} is a requirement for package {pkg_name}"
+                    if rule.condition != EMPTY_SPEC:
+                        info_msg += f" when {rule.condition}"
+                    if rule.message:
+                        info_msg += f" ({rule.message})"
+                    member_id = self.condition(
+                        required_spec=when_spec,
+                        imposed_spec=spec,
+                        required_name=pkg_name,
+                        msg=info_msg,
+                        context=context,
+                    )
+
+                    # Conditions don't handle conditional dependencies directly
+                    # Those are handled separately here
+                    self.generate_conditional_dep_conditions(spec, member_id)
+                except Exception as e:
+                    # Do not raise if the rule comes from the 'all' subsection, since usability
+                    # would be impaired. If a rule does not apply for a specific package, just
+                    # discard it.
+                    if rule.kind != RequirementKind.DEFAULT:
+                        raise RuntimeError(
+                            "cannot emit requirements for the solver: " + str(e)
+                        ) from e
+                    continue
+
+                self.gen.fact(fn.requirement_group_member(member_id, pkg_name, requirement_grp_id))
+                self.gen.fact(
+                    fn.requirement_has_weight(member_id, requirement_weight * weight_multiplier)
+                )
+                self.gen.newline()
+                requirement_weight += 1
+
+    def external_packages(self, packages_with_externals):
+        """Facts on external packages, from packages.yaml and implicit externals."""
+        self.gen.h1("External packages")
+        for pkg_name, data in packages_with_externals.items():
+            if pkg_name == "all":
+                continue
+
+            # This package is not among possible dependencies
+            if pkg_name not in self.pkgs:
+                continue
+
+            if not data.get("buildable", True):
+                self.gen.h2(f"External package: {pkg_name}")
+                self.gen.fact(fn.buildable_false(pkg_name))
+
+    def preferred_variants(self, pkg_name):
+        """Facts on concretization preferences, as read from packages.yaml"""
+        preferred_variants = spack.package_prefs.preferred_variants(
+            pkg_name, configuration=self.context.config, repo=self.context.repo
+        )
+        if not preferred_variants:
+            return
+
+        self.gen.h2(f"Package preferences: {pkg_name}")
+
+        for variant_name in sorted(preferred_variants):
+            variant = preferred_variants[variant_name]
+
+            # perform validation of the variant and values
+            try:
+                variant_defs = vt.prevalidate_variant_value(
+                    self.clauses.pkg_class(pkg_name), variant
+                )
+            except (vt.InvalidVariantValueError, KeyError, ValueError) as e:
+                tty.debug(
+                    f"[SETUP]: rejected {str(variant)} as a preference for {pkg_name}: {str(e)}"
+                )
+                continue
+
+            for value in variant.values:
+                for variant_def in variant_defs:
+                    self.clauses.record_variant_value(pkg_name, variant_def, value)
+                self.gen.fact(
+                    fn.variant_default_value_from_packages_yaml(pkg_name, variant.name, value)
+                )
+
+    def target_preferences(self):
+        key_fn = spack.package_prefs.target_sort_key(self.context.config)
+
+        if not self.target_specs_cache:
+            self.target_specs_cache = [
+                spack.spec.Spec("target={0}".format(target_name))
+                for _, target_name in self.default_targets
+            ]
+
+        package_targets = self.target_specs_cache[:]
+        package_targets.sort(key=key_fn)
+        for i, preferred in enumerate(package_targets):
+            self.gen.fact(fn.target_weight(str(preferred.architecture.target), i))
+
+    def define_package_versions_and_validate_preferences(
+        self, possible_pkgs: Set[str], *, require_checksum: bool
+    ):
+        """Declare any versions in specs not declared in packages."""
+        packages_yaml = self.context.config.get_config("packages")
+        for pkg_name in sorted(possible_pkgs):
+            pkg_cls = self.clauses.pkg_class(pkg_name)
+
+            # All the versions from the corresponding package.py file. Since concepts
+            # like being a "develop" version or being preferred exist only at a
+            # package.py level, sort them in this partial list here
+            from_package_py = list(pkg_cls.versions.items())
+
+            if require_checksum and pkg_cls.has_code:
+                from_package_py = [x for x in from_package_py if _is_checksummed_version(x)]
+
+            for v, version_info in from_package_py:
+                self.possible_versions[pkg_name][v].append(Provenance.PACKAGE_PY)
+
+            if pkg_name not in packages_yaml or "version" not in packages_yaml[pkg_name]:
+                continue
+
+            # TODO(psakiev) Need facts about versions
+            # - requires_commit (associated with tag or branch)
+            from_packages_yaml: List[vn.ConcreteVersion] = []
+
+            for vstr in packages_yaml[pkg_name]["version"]:
+                cfg_ver = spack.version.git_ref_lookup.assign_git_version(
+                    pkg_name,
+                    vn.ver(vstr),
+                    repo=self.context.repo,
+                    misc_cache=self.context.misc_cache,
+                    config=self.context.config,
+                )
+
+                if isinstance(cfg_ver, vn.GitVersion):
+                    if not require_checksum or cfg_ver.is_commit:
+                        from_packages_yaml.append(cfg_ver)
+                else:
+                    matches = [x for x in self.possible_versions[pkg_name] if x.satisfies(cfg_ver)]
+                    matches.sort(reverse=True)
+                    if not matches:
+                        raise spack.error.ConfigError(
+                            f"Preference for version {cfg_ver} does not match any known "
+                            f"version of {pkg_name}"
+                        )
+                    from_packages_yaml.extend(matches)
+
+            from_packages_yaml = list(spack.util.lang.dedupe(from_packages_yaml))
+            for v in from_packages_yaml:
+                provenance = Provenance.PACKAGES_YAML
+                if isinstance(v, vn.GitVersion):
+                    provenance = Provenance.PACKAGES_YAML_GIT_VERSION
+                self.possible_versions[pkg_name][v].append(provenance)
+            self.versions_from_yaml[pkg_name] = from_packages_yaml
+
+    def define_ad_hoc_versions_from_specs(self, specs, origin, *, require_checksum: bool):
+        """Add concrete versions to possible versions from lists of CLI/dev specs."""
+        for s in traverse.traverse_nodes(specs):
+            # If there is a concrete version on the CLI *that we know nothing
+            # about*, add it to the known versions.
+            version = s.versions.concrete
+
+            if version is None or (any((v == version) for v in self.possible_versions[s.name])):
+                continue
+
+            if require_checksum and not _is_checksummed_git_version(version):
+                raise UnsatisfiableSpecError(
+                    s.format("No matching version for constraint {name}{@versions}")
+                )
+
+            self.possible_versions[s.name][version].append(origin)
+
+    def _supported_targets(self, compiler_name, compiler_version, targets):
+        """Get a list of which targets are supported by the compiler.
+
+        Results are ordered most to least recent.
+        """
+        supported, unsupported = [], []
+
+        for target in targets:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    target.optimization_flags(
+                        compiler_name, compiler_version.dotted_numeric_string
+                    )
+                supported.append(target)
+            except spack.vendor.archspec.cpu.UnsupportedMicroarchitecture:
+                unsupported.append(target)
+            except ValueError:
+                unsupported.append(target)
+
+        return supported, unsupported
+
+    def platform_defaults(self):
+        self.gen.h2("Default platform")
+        platform = spack.platforms.host()
+        self.gen.fact(fn.node_platform_default(platform))
+        self.gen.fact(fn.allowed_platform(platform))
+
+    def os_defaults(self, specs):
+        self.gen.h2("Possible operating systems")
+        platform = spack.platforms.host()
+
+        # create set of OS's to consider
+        buildable = platform.buildable_oses()
+
+        # Consider any OS's mentioned on the command line. We need this to
+        # cross-concretize in CI, and for some tests.
+        # TODO: OS should really be more than just a label -- rework this.
+        for spec in specs:
+            if spec.architecture and spec.architecture.os:
+                buildable.add(spec.architecture.os)
+
+        # make directives for buildable OS's
+        for build_os in sorted(buildable):
+            self.gen.fact(fn.buildable_os(build_os))
+
+        def keyfun(os):
+            return (
+                os == platform.default_os,  # prefer default
+                os not in buildable,  # then prefer buildables
+                os,  # then sort by name
+            )
+
+        all_oses = buildable.union(self.possible_oses)
+        ordered_oses = sorted(all_oses, key=keyfun, reverse=True)
+
+        # output the preference order of OS's for the concretizer to choose
+        for i, os_name in enumerate(ordered_oses):
+            self.gen.fact(fn.os(os_name, i))
+
+    def target_defaults(self, specs):
+        """Add facts about targets and target compatibility."""
+        self.gen.h2("Target compatibility")
+
+        # Add targets explicitly requested from specs
+        candidate_targets = []
+        for x in self.possible_graph.candidate_targets():
+            if all(
+                self.possible_graph.unreachable(pkg_name=pkg_name, when_spec=f"target={x}")
+                for pkg_name in self.pkgs
+            ):
+                tty.debug(f"[{__name__}] excluding target={x}, cause no package can use it")
+                continue
+            candidate_targets.append(x)
+
+        host_compatible = self.context.config.get("concretizer:targets:host_compatible")
+        for spec in specs:
+            if not spec.architecture or not spec.architecture.target:
+                continue
+
+            target_name = spec.target.name
+            target = spack.vendor.archspec.cpu.TARGETS.get(target_name)
+            if not target:
+                if spec.architecture.target_concrete:
+                    raise spack.error.SpecError(
+                        f"the target '{target_name}' in '{spec} is not a known target. "
+                        f"Run 'spack arch --known-targets' to see valid targets."
+                    )
+                # range/list constraint (contains ':' or ','): keep existing path
+                self.clauses.target_ranges(spec, None)
+                continue
+
+            if target not in candidate_targets and not host_compatible:
+                candidate_targets.append(target)
+                for ancestor in target.ancestors:
+                    if ancestor not in candidate_targets:
+                        candidate_targets.append(ancestor)
+
+        platform = spack.platforms.host()
+        uarch = spack.vendor.archspec.cpu.TARGETS.get(platform.default)
+        best_targets = {uarch.family.name}
+        for compiler in self.possible_compilers:
+            try:
+                archspec_name = self.context.repo.get(compiler).archspec_name()
+            except spack.repo.UnknownEntityError:
+                # Reusable compilers may come from a repo that is no longer configured
+                archspec_name = compiler.name
+            supported, unsupported = self._supported_targets(
+                archspec_name, compiler.version, candidate_targets
+            )
+
+            for target in supported:
+                best_targets.add(target.name)
+                self.gen.fact(fn.target_supported(compiler.name, compiler.version, target.name))
+
+            if supported:
+                self.gen.fact(
+                    fn.target_supported(compiler.name, compiler.version, uarch.family.name)
+                )
+
+            for target in unsupported:
+                self.gen.fact(
+                    fn.target_not_supported(compiler.name, compiler.version, target.name)
+                )
+
+            self.gen.newline()
+
+        i = 0
+        for target in candidate_targets:
+            self.gen.fact(fn.target(target.name))
+            self.gen.fact(fn.target_family(target.name, target.family.name))
+            self.gen.fact(fn.target_compatible(target.name, target.name))
+            # Code for ancestor can run on target
+            for ancestor in target.ancestors:
+                self.gen.fact(fn.target_compatible(target.name, ancestor.name))
+
+            # prefer best possible targets; weight others poorly so
+            # they're not used unless set explicitly
+            # these are stored to be generated as facts later offset by the
+            # number of preferred targets
+            if target.name in best_targets:
+                self.default_targets.append((i, target.name))
+                i += 1
+            else:
+                self.default_targets.append((100, target.name))
+            self.gen.newline()
+
+        self.default_targets = list(sorted(set(self.default_targets)))
+        self.target_preferences()
+
+    def define_version_constraints(self):
+        """Define what version_satisfies(...) means in ASP logic."""
+
+        sorted_versions = {}
+        for pkg_name in self.possible_versions:
+            possible_versions = list(self.possible_versions[pkg_name])
+            possible_versions.sort()
+            sorted_versions[pkg_name] = possible_versions
+            for idx, v in enumerate(possible_versions):
+                self.gen.pkg_fact(pkg_name, fn.version_order(v, idx))
+                if v in self.git_commit_versions[pkg_name]:
+                    sha = self.git_commit_versions[pkg_name].get(v)
+                    if sha:
+                        self.gen.pkg_fact(pkg_name, fn.version_has_commit(v, sha))
+                    else:
+                        self.gen.pkg_fact(pkg_name, fn.version_needs_commit(v))
+            self.gen.newline()
+        self.gen.newline()
+
+        for pkg_name, set_of_versions in sorted(self.clauses.version_constraints.items()):
+            possible_versions = sorted_versions.get(pkg_name)
+            if possible_versions is None:
+                continue
+            for versions in sorted(set_of_versions):
+                # Look for contiguous ranges of versions that satisfy the constraint
+                start_idx = None
+                for current_idx, v in enumerate(possible_versions):
+                    if v.satisfies(versions):
+                        if start_idx is None:
+                            start_idx = current_idx
+                    elif start_idx is not None:
+                        # End of a contiguous satisfying range found
+                        version_range = fn.version_range(versions, start_idx, current_idx - 1)
+                        self.gen.pkg_fact(pkg_name, version_range)
+                        start_idx = None
+                if start_idx is not None:
+                    version_range = fn.version_range(
+                        versions, start_idx, len(possible_versions) - 1
+                    )
+                    self.gen.pkg_fact(pkg_name, version_range)
+            self.gen.newline()
+
+    def collect_virtual_constraints(self):
+        """Define versions for constraints on virtuals.
+
+        Must be called before define_version_constraints().
+        """
+
+        # extract all the real versions mentioned in version ranges
+        def versions_for(v):
+            if isinstance(v, vn.StandardVersion):
+                yield v
+            elif isinstance(v, vn.ClosedOpenRange):
+                yield v.lo
+                yield vn._prev_version(v.hi)
+            elif isinstance(v, vn.VersionList):
+                for e in v:
+                    yield from versions_for(e)
+            else:
+                raise TypeError(f"expected version type, found: {type(v)}")
+
+        # Define a set of synthetic possible versions for virtuals that don't define versions in a
+        # package.py file. This ensures that `version_satisfies(Package, Constraint, Version)` has
+        # the same semantics for virtuals as for regular packages.
+        for pkg_name, versions in self.clauses.version_constraints.items():
+            # Not a virtual package
+            if pkg_name not in self.possible_virtuals:
+                continue
+
+            possible_versions = {pv for v in versions for pv in versions_for(v)}
+            for version in possible_versions:
+                self.possible_versions[pkg_name][version].append(Provenance.VIRTUAL_CONSTRAINT)
+
+    def define_target_constraints(self):
+        def _all_targets_satisfiying(single_constraint):
+            allowed_targets = []
+
+            if ":" not in single_constraint:
+                return [single_constraint]
+
+            t_min, _, t_max = single_constraint.partition(":")
+            for test_target in spack.vendor.archspec.cpu.TARGETS.values():
+                # Check lower bound
+                if t_min and not t_min <= test_target:
+                    continue
+
+                # Check upper bound
+                if t_max and not t_max >= test_target:
+                    continue
+
+                allowed_targets.append(test_target)
+            return allowed_targets
+
+        cache = {}
+        for target_constraint in sorted(self.clauses.target_constraints, key=lambda x: x.name):
+            # Construct the list of allowed targets for this constraint
+            allowed_targets = []
+            for single_constraint in str(target_constraint).split(","):
+                if single_constraint not in cache:
+                    cache[single_constraint] = _all_targets_satisfiying(single_constraint)
+                allowed_targets.extend(cache[single_constraint])
+
+            for target in allowed_targets:
+                self.gen.fact(fn.target_satisfies(target_constraint, target))
+            self.gen.newline()
+
+    def define_variant_values(self):
+        """Validate variant values from the command line.
+
+        Add valid variant values from the command line to the possible values for
+        variant definitions.
+
+        """
+        # for determinism, sort by variant ids, not variant def ids (which are object ids)
+        def_info = []
+        for pkg_name, variant_def_id, value in sorted(self.clauses.variant_values_from_specs):
+            try:
+                vid = self.variant_ids_by_def_id[variant_def_id]
+            except KeyError:
+                tty.debug(
+                    f"[{__name__}] cannot retrieve id of the {value} variant from {pkg_name}"
+                )
+                continue
+            def_info.append((pkg_name, vid, value))
+
+        # Tell the concretizer about possible values from specs seen in spec_clauses().
+        for pkg_name, vid, value in sorted(def_info):
+            self.gen.pkg_fact(pkg_name, fn.variant_possible_value(vid, value))
+
+    def register_concrete_spec(self, spec, possible: set, *, selectable: bool = True):
+        # tell the solver about any installed packages that could
+        # be dependencies (don't tell it about the others)
+        if spec.name not in possible:
+            return
+
+        try:
+            # Only consider installed packages for repo we know
+            self.context.repo.get(spec)
+        except (spack.repo.UnknownNamespaceError, spack.repo.UnknownPackageError) as e:
+            tty.debug(f"[REUSE] Issues when trying to reuse {spec.short_spec}: {str(e)}")
+            return
+
+        self.reusable_and_possible.add(spec, selectable=selectable)
+
+    def concrete_specs(self):
+        """Emit facts for reusable specs"""
+        for h, spec in self.reusable_and_possible.explicit_items():
+            if self.reusable_and_possible.is_selectable(h):
+                # this indicates that there is a spec like this installed
+                self.gen.fact(fn.installed_hash(spec.name, h))
+            else:
+                # the hash is known, but only a parent being reused can impose it
+                self.gen.fact(fn.imposable_hash(spec.name, h))
+            # indirection layer between hash constraints and imposition to allow for splicing
+            for pred in self.clauses.spec_clauses(spec, body=True, required_from=None):
+                self.gen.fact(fn.hash_attr(h, *pred.args))
+            self.gen.newline()
+
+        for spec in self.reusable_and_possible.values():
+            provenance = Provenance.INSTALLED
+            if isinstance(spec.version, vn.GitVersion):
+                provenance = Provenance.INSTALLED_GIT_VERSION
+
+            self.possible_versions[spec.name][spec.version].append(provenance)
+            self.possible_oses.add(spec.os)
+
+    def define_concrete_input_specs(self, specs: tuple, possible: set):
+        # any concrete specs in the input spec list
+        for input_spec in specs:
+            for spec in input_spec.traverse():
+                if spec.concrete:
+                    self.register_concrete_spec(spec, possible)
+
+    def impossible_dependencies_check(self, specs) -> None:
+        for edge in traverse.traverse_edges(specs):
+            possible_deps = self.pkgs
+            if self.context.repo.is_virtual(edge.spec.name):
+                possible_deps = self.possible_virtuals
+            if edge.spec.name not in possible_deps and not str(edge.when):
+                raise InvalidDependencyError(
+                    f"'{edge.spec.name}' is not a possible dependency of any root spec"
+                )
+
+    def input_spec_version_check(self, specs) -> None:
+        """Raise an error early if no versions exist that can satisfy the inputs."""
+        impossible = []
+
+        for spec in traverse.traverse_nodes(specs):
+            if self.context.repo.is_virtual(spec.name):
+                continue
+            if spec.name not in self.pkgs:
+                continue  # conditional dependency that won't be satisfied
+
+            possible: Iterable = self.possible_versions.get(spec.name, set())
+            if not any(v.satisfies(spec.versions) for v in possible):
+                impossible.append(spec)
+
+        if impossible:
+            raise InvalidVersionError(
+                "No version exists that satisfies these input specs:",
+                "    " + ", ".join(str(spec) for spec in impossible),
+            )
+
+    def _validate_input_specs(self, specs: Sequence[spack.spec.Spec]) -> None:
+        _check_unknown_virtuals_in_input_specs(specs, repo=self.context.repo)
+
+        repo = self.context.repo
+        analyzer = self.possible_graph
+
+        for root in specs:
+            for s in root.traverse():
+                if repo.is_virtual(s.name):
+                    # Constraints beyond versions could refer to the virtual or its provider;
+                    # the solver supports neither interpretation.
+                    if not spack.spec.constrains_only_name_and_versions(s):
+                        start_str = f"'{root}'" if s == root else f"'{s}' in '{root}'"
+                        raise UnsatisfiableSpecError(
+                            f"cannot concretize {start_str}: the virtual package '{s.name}' "
+                            f"supports only version constraints"
+                        )
+                    continue
+
+                try:
+                    repo.get_pkg_class(s.fullname)
+                except spack.repo.UnknownPackageError:
+                    raise UnsatisfiableSpecError(
+                        f"cannot concretize '{root}', since '{s.name}' does not exist"
+                    )
+
+                if s.concrete:
+                    continue
+
+                direct_edges = [
+                    e for e in s.edges_to_dependencies() if e.direct and e.when == EMPTY_SPEC
+                ]
+                deps = {edge.spec.name for edge in direct_edges}
+                # Virtuals on a direct edge, must be virtuals the node can actually depend on
+                required_virtuals = {virtual for edge in direct_edges for virtual in edge.virtuals}
+                if deps or required_virtuals:
+                    graph = analyzer.possible_dependencies(
+                        s, allowed_deps=dt.ALL, transitive=False
+                    )
+                    deps.difference_update(graph.real_pkgs, graph.virtuals)
+                    required_virtuals.difference_update(graph.virtuals)
+                    invalid = deps | required_virtuals
+                    if invalid:
+                        start_str = f"'{root}'" if s == root else f"'{s}' in '{root}'"
+                        raise UnsatisfiableSpecError(
+                            f"{start_str} cannot depend on {', '.join(sorted(invalid))}"
+                        )
+
+                spack.spec.Spec.ensure_valid_variants(s, repo=repo)
+
+    def _assign_git_versions(self, spec: spack.spec.Spec) -> spack.spec.Spec:
+        """Return ``spec`` with every git ref version resolved against this setup's context."""
+        return spack.version.git_ref_lookup.assign_git_versions(
+            spec,
+            repo=self.context.repo,
+            misc_cache=self.context.misc_cache,
+            config=self.context.config,
+        )
+
+    def setup(
+        self,
+        specs: Sequence[spack.spec.Spec],
+        *,
+        reuse: Optional[List[spack.spec.Spec]] = None,
+        packages_with_externals=None,
+    ) -> "ProblemInstanceBuilder":
+        """Generate an ASP program with relevant constraints for specs.
+
+        This calls methods on the solve driver to set up the problem with
+        facts and rules from all possible dependencies of the input
+        specs, as well as constraints from the specs themselves.
+
+        Arguments:
+            specs: list of Specs to solve
+            reuse: list of concrete specs that can be reused
+            packages_with_externals: precomputed packages config with implicit externals
+
+        Return:
+            A ProblemInstanceBuilder populated with facts and rules for an ASP solve.
+        """
+        reuse = reuse or []
+        if packages_with_externals is None:
+            packages_with_externals = (
+                spack.externals_config.external_config_with_implicit_externals(self.context)
+            )
+        self._validate_input_specs(specs)
+        self.gen = ProblemInstanceBuilder()
+        self.clauses = SpecClauseGenerator(
+            repo=self.context.repo,
+            libcs=sorted(spack.externals_config.all_libcs(self.context)),
+            explicitly_required_namespaces={
+                node.name: node.namespace
+                for node in traverse.traverse_nodes(specs)
+                if node.namespace is not None
+            },
+        )
+
+        # Get compilers from buildcaches only if injected through "reuse" specs
+        supported_compilers = spack.compilers.config.supported_compilers(repo=self.context.repo)
+        compilers_from_reuse = {
+            x for x in reuse if x.name in supported_compilers and not x.external
+        }
+        candidate_compilers, self.rejected_compilers = possible_compilers(context=self.context)
+        # Compilers installed by Spack are candidates for the solve, no matter what
+        # "concretizer:reuse" says. Their link and run dependencies are needed to impose a
+        # reused compiler, but they must not become reusable specs on their own: that is up
+        # to "concretizer:reuse", like for any other installed spec.
+        installed_compilers = [x for x in candidate_compilers if not x.external]
+        reused_set = set(reuse)
+        reuse += [x for x in installed_compilers if x not in reused_set]
+        compiler_dependencies = [
+            x
+            for x in traverse.traverse_nodes(
+                installed_compilers, deptype=("link", "run"), root=False
+            )
+            if x not in reused_set
+        ]
+
+        candidate_compilers.update(compilers_from_reuse)
+        self.possible_compilers = list(candidate_compilers)
+
+        self.possible_compilers.sort()
+
+        self.compiler_mixing()
+
+        self.gen.h1("Runtimes")
+        injected_dependencies = self.define_runtime_constraints()
+
+        node_counter = create_counter(
+            list(specs) + injected_dependencies,
+            tests=self.tests,
+            possible_graph=self.possible_graph,
+        )
+        self.possible_virtuals = node_counter.possible_virtuals()
+        self.pkgs = node_counter.possible_dependencies()
+
+        self.requirement_parser.parse_rules_from_input_specs(specs)
+        self.gen.h1("Generic information")
+        if spack.platforms.using_libc_compatibility():
+            for libc in self.clauses.libcs:
+                self.gen.fact(fn.host_libc(libc.name, libc.version))
+
+        self.gen.newline()
+        for pkg_name in spack.compilers.config.supported_compilers(repo=self.context.repo):
+            self.gen.fact(fn.compiler_package(pkg_name))
+
+        # Calculate develop specs
+        # they will be used in addition to command line specs
+        # in determining known versions/targets/os
+        dev_specs: Tuple[spack.spec.Spec, ...] = ()
+        env = active_environment()
+        if env:
+            dev_specs = tuple(
+                self._assign_git_versions(spack.spec.Spec(info["spec"])).constrained(
+                    'dev_path="%s"'
+                    % spack.config.canonicalize_path(
+                        info["path"], default_wd=env.path, config=self.context.config
+                    )
+                )
+                for name, info in env.dev_specs_from(self.context.config).items()
+            )
+
+        specs = tuple(specs)  # ensure compatible types to add
+
+        self.gen.h1("Reusable concrete specs")
+        self.define_concrete_input_specs(specs, self.pkgs)
+        if reuse:
+            self.gen.fact(fn.optimize_for_reuse())
+            for reusable_spec in reuse:
+                self.register_concrete_spec(reusable_spec, self.pkgs)
+        # Registered after the reuse list, so that a dependency of an installed compiler that
+        # is also reusable on its own keeps being selectable.
+        for compiler_dependency in compiler_dependencies:
+            self.register_concrete_spec(compiler_dependency, self.pkgs, selectable=False)
+        self.concrete_specs()
+
+        self.gen.h1("Generic statements on possible packages")
+        node_counter.possible_packages_facts(self.gen, fn)
+
+        self.gen.h1("Possible flags on nodes")
+        for flag in spack.spec.FlagMap.valid_compiler_flags():
+            self.gen.fact(fn.flag_type(flag))
+        self.gen.newline()
+
+        self.gen.h1("General Constraints")
+        self.config_compatible_os()
+
+        # architecture defaults
+        self.platform_defaults()
+        self.os_defaults(specs + dev_specs)
+        self.target_defaults(specs + dev_specs)
+
+        self.virtual_requirements_and_weights()
+        self.external_packages(packages_with_externals)
+
+        # TODO: make a config option for this undocumented feature
+        checksummed = "SPACK_CONCRETIZER_REQUIRE_CHECKSUM" in os.environ
+        self.define_package_versions_and_validate_preferences(
+            self.pkgs, require_checksum=checksummed
+        )
+        self.define_ad_hoc_versions_from_specs(
+            specs, Provenance.SPEC, require_checksum=checksummed
+        )
+        self.define_ad_hoc_versions_from_specs(
+            dev_specs, Provenance.DEV_SPEC, require_checksum=checksummed
+        )
+        self.validate_and_define_versions_from_requirements(require_checksum=checksummed)
+
+        # Global deprecation-check scope (runtime vs. the whole DAG)
+        self.gen.fact(fn.deprecation_scope(self.deprecation_policy.scope))
+
+        self.gen.h1("Package Constraints")
+        for pkg in sorted(self.pkgs):
+            self.gen.h2(f"Package rules: {pkg}")
+            self.pkg_rules(pkg, tests=self.tests)
+            self.preferred_variants(pkg)
+
+        self.gen.h2("Deprecation labels fixed on reusable specs")
+        self.reused_deprecation_fix_facts(self.reusable_and_possible.values())
+
+        self.gen.h1("Condition Triggers and Imposed Effects")
+        self.trigger_rules()
+        self.effect_rules()
+
+        self.gen.h1("Special variants")
+        self.define_auto_variant("dev_path", multi=False)
+        self.define_auto_variant("commit", multi=False)
+        self.define_auto_variant("patches", multi=True)
+
+        self.gen.h1("Develop specs")
+        # Inject dev_path from environment
+        for ds in dev_specs:
+            self.condition(spack.spec.Spec(ds.name), ds, msg=f"{ds.name} is a develop spec")
+            self.trigger_rules()
+            self.effect_rules()
+
+        self.gen.h1("Spec Constraints")
+        self.literal_specs(specs)
+
+        self.gen.h1("Variant Values defined in specs")
+        self.define_variant_values()
+
+        self.gen.h1("Version Constraints")
+        self.collect_virtual_constraints()
+        self.define_version_constraints()
+
+        self.gen.h1("Target Constraints")
+        self.define_target_constraints()
+
+        # once we've done a full traversal and know possible versions, check that the
+        # requested solve is at least consistent.
+        # do not check dependency and version availability for already concrete specs
+        # as they come from reusable specs
+        abstract_specs = [s for s in specs if not s.concrete]
+        self.impossible_dependencies_check(abstract_specs)
+        self.input_spec_version_check(abstract_specs)
+
+        return self.gen
+
+    def compiler_mixing(self):
+        should_mix = self.context.config.get("concretizer:compiler_mixing", True)
+        if should_mix is True:
+            return
+        # anything besides should_mix: true
+        for lang in COMPILER_WRAPPER_LANGUAGES:
+            self.gen.fact(fn.no_compiler_mixing(lang))
+        # user specified an allow-list
+        if isinstance(should_mix, list):
+            for pkg_name in should_mix:
+                self.gen.fact(fn.allow_mixing(pkg_name))
+
+    def define_runtime_constraints(self) -> List[spack.spec.Spec]:
+        """Define the constraints to be imposed on the runtimes, and returns a list of
+        injected packages.
+        """
+        recorder = RuntimePropertyRecorder(self)
+
+        for compiler in self.possible_compilers:
+            try:
+                compiler_cls = self.context.repo.get_pkg_class(compiler.name)
+            except spack.repo.UnknownPackageError:
+                pass
+            else:
+                if hasattr(compiler_cls, "runtime_constraints"):
+                    compiler_cls.runtime_constraints(spec=compiler, pkg=recorder)
+                # Inject default flags for compilers
+                recorder("*").default_flags(compiler)
+
+            # Add a dependency on the compiler wrapper
+            compiler_str = f"{compiler.name} /{compiler.dag_hash()}"
+            for language in COMPILER_WRAPPER_LANGUAGES:
+                # Using compiler.name causes a bit of duplication, but that is taken care of by
+                # clingo during grounding.
+                recorder("*").depends_on(
+                    "compiler-wrapper",
+                    when=f"%[deptypes=build virtuals={language}] {compiler.name}",
+                    type="build",
+                    description=f"Add compiler wrapper when using {compiler.name} for {language}",
+                )
+
+            if not spack.platforms.using_libc_compatibility():
+                continue
+
+            current_libc = None
+            if compiler.external or self.context.store.db.installed(compiler):
+                current_libc = CompilerPropertyDetector(
+                    compiler, repo=self.context.repo, cache=self.compiler_cache
+                ).default_libc()
+            else:
+                try:
+                    current_libc = compiler["libc"]
+                except (KeyError, RuntimeError) as e:
+                    tty.debug(f"{compiler} cannot determine libc because: {e}")
+
+            if current_libc:
+                recorder("*").depends_on(
+                    "libc",
+                    when=f"%[deptypes=build] {compiler.name}",
+                    type="link",
+                    description=f"Add libc when using {compiler.name}",
+                )
+                recorder("*").depends_on(
+                    f"{current_libc.name}@={current_libc.version}",
+                    when=f"%[deptypes=build] {compiler_str}",
+                    type="link",
+                    description=f"Libc is {current_libc} when using {compiler}",
+                )
+
+        recorder.consume_facts()
+        return sorted(recorder.injected_dependencies)
+
+    def literal_specs(self, specs):
+        for spec in sorted(specs):
+            self.gen.h2(f"Spec: {str(spec)}")
+            condition_id = next(self._id_counter)
+            trigger_id = next(self._id_counter)
+
+            # Special condition triggered by "literal_solved"
+            self.gen.fact(fn.literal(trigger_id))
+            self.gen.pkg_fact(spec.name, fn.condition_trigger(condition_id, trigger_id))
+            self.gen.fact(fn.condition_reason(condition_id, f"{spec} requested explicitly"))
+
+            imposed_spec_key = str(spec), None
+            cache = self._effect_cache[spec.name]
+            if imposed_spec_key in cache:
+                effect_id, requirements = cache[imposed_spec_key]
+            else:
+                effect_id = next(self._id_counter)
+                context = SourceContext()
+                context.source = "literal"
+                requirements = self.clauses.spec_clauses(spec, context=context)
+            root_name = spec.name
+            for clause in requirements:
+                clause_name = clause.args[0]
+                if clause_name == "variant_set":
+                    requirements.append(
+                        fn.attr("variant_default_value_from_cli", *clause.args[1:])
+                    )
+                elif clause_name in ("node", "virtual_node", "hash"):
+                    # These facts are needed to compute the "condition_set" of the root
+                    pkg_name = clause.args[1]
+                    self.gen.fact(fn.mentioned_in_literal(trigger_id, root_name, pkg_name))
+
+            requirements.append(
+                fn.attr(
+                    "virtual_root" if self.context.repo.is_virtual(spec.name) else "root",
+                    spec.name,
+                )
+            )
+            requirements = [x for x in requirements if x.args[0] != "depends_on"]
+            cache[imposed_spec_key] = (effect_id, requirements)
+            self.gen.pkg_fact(spec.name, fn.condition_effect(condition_id, effect_id))
+
+            # Create subcondition with any conditional dependencies
+            # spec_clauses() does not do anything with conditional dependencies
+            self.generate_conditional_dep_conditions(spec, condition_id)
+
+            if self.concretize_everything:
+                self.gen.fact(fn.solve_literal(trigger_id))
+
+        # Trigger rules are needed to allow conditional specs
+        self.trigger_rules()
+        self.effect_rules()
+
+    def generate_conditional_dep_conditions(self, spec: spack.spec.Spec, condition_id: int):
+        """Generate a subcondition in the trigger for any conditional dependencies.
+
+        Dependencies are always modeled by a condition. For conditional dependencies,
+        the when-spec is added as a subcondition of the trigger to ensure the dependency
+        is only activated when the subcondition holds.
+        """
+        for dspec in spec.traverse_edges():
+            # Ignore unconditional deps
+            if dspec.when == EMPTY_SPEC:
+                continue
+
+            # Cannot use "virtual_node" attr as key for condition
+            # because reused specs do not track virtual nodes.
+            # Instead, track whether the parent uses the virtual
+            def virtual_handler(
+                name: str, input_spec: spack.spec.Spec, requirements: List[AspFunction]
+            ) -> List[AspFunction]:
+                ret = remove_facts("virtual_node")(name, input_spec, requirements)
+                for edge in input_spec.traverse_edges(root=False, cover="edges"):
+                    if self.context.repo.is_virtual(edge.spec.name):
+                        parent_name = name if edge.parent is input_spec else edge.parent.name
+                        ret.append(fn.attr("uses_virtual", parent_name, edge.spec.name))
+                return ret
+
+            context = ConditionContext()
+            context.source = ConstraintOrigin.append_type_suffix(
+                dspec.parent.name, ConstraintOrigin.CONDITIONAL_SPEC
+            )
+            # Default is to remove node-like attrs, override here
+            context.transform_required = virtual_handler
+            context.transform_imposed = identity_for_facts
+
+            try:
+                subcondition_id = self.condition(
+                    dspec.when,
+                    spack.spec.Spec(dspec.format(unconditional=True)),
+                    required_name=dspec.parent.name,
+                    context=context,
+                    msg=f"Conditional dependency in ^[when={dspec.when}]{dspec.spec}",
+                )
+                self.gen.fact(fn.subcondition(subcondition_id, condition_id))
+            except vt.UnknownVariantError as e:
+                # A variant in the 'when=' condition can't apply to the parent of the edge
+                tty.debug(f"[{__name__}] cannot emit subcondition for {dspec.format()}: {e}")
+
+    def validate_and_define_versions_from_requirements(self, *, require_checksum: bool):
+        """If package requirements mention concrete versions that are not mentioned
+        elsewhere, then we need to collect those to mark them as possible
+        versions. If they are abstract and statically have no match, then we
+        need to throw an error. This function assumes all possible versions are already
+        registered in self.possible_versions."""
+        for pkg_name, d in self.context.config.get_config("packages").items():
+            if pkg_name == "all" or "require" not in d:
+                continue
+
+            for s in traverse.traverse_nodes(self._specs_from_requires(pkg_name, d["require"])):
+                if s.name not in self.pkgs or s.versions == vn.any_version:
+                    continue
+
+                s = self._assign_git_versions(s)
+                name, versions = s.name, s.versions
+                v = versions.concrete
+
+                if not v:
+                    # If the version is not concrete, check it's statically concretizable. If
+                    # not throw an error, which is just so that users know they need to change
+                    # their config, instead of getting a hard to decipher concretization error.
+                    if not any(x for x in self.possible_versions[name] if x.satisfies(versions)):
+                        raise spack.error.ConfigError(
+                            f"Version requirement {versions} on {pkg_name} for {name} "
+                            f"cannot match any known version from package.py or externals"
+                        )
+                    continue
+
+                if v in self.possible_versions[name]:
+                    continue
+
+                # If concrete an not yet defined, conditionally define it, like we do for specs
+                # from the command line.
+                if not require_checksum or _is_checksummed_git_version(v):
+                    self.possible_versions[name][v].append(Provenance.PACKAGE_REQUIREMENT)
+
+    def _specs_from_requires(self, pkg_name, section):
+        """Collect specs from a requirement rule"""
+        if isinstance(section, str):
+            yield _spec_with_default_name(section, pkg_name)
+            return
+
+        for spec_group in section:
+            if isinstance(spec_group, str):
+                yield _spec_with_default_name(spec_group, pkg_name)
+                continue
+
+            # Otherwise it is an object. The object can contain a single
+            # "spec" constraint, or a list of them with "any_of" or
+            # "one_of" policy.
+            if "spec" in spec_group:
+                yield _spec_with_default_name(spec_group["spec"], pkg_name)
+                continue
+
+            key = "one_of" if "one_of" in spec_group else "any_of"
+            for s in spec_group[key]:
+                yield _spec_with_default_name(s, pkg_name)
+
+
+class ProblemInstanceBuilder:
+    """Provides an interface to construct a problem instance.
+
+    Once all the facts and rules have been added, the problem instance can be retrieved with:
+
+    >>> builder = ProblemInstanceBuilder()
+    >>> ...
+    >>> problem_instance = builder.value()
+
+    The problem instance can be added directly to the "control" structure of clingo.
+
+    Facts are usually added as ``AspFunction`` objects, see :meth:`fact`. The facts that a solve
+    writes out by the ten thousands, those of its conditions, have a writer of their own here
+    instead: they are written out once and never looked at again, so there is no point in
+    building the objects, and the writers are the one place that spells out their ASP form.
+    """
+
+    def __init__(self) -> None:
+        self.asp_problem: List[str] = []
+        #: Cache of quoted Python strings for use in ASP
+        self.quoted: QuotedStrings = {}
+
+    def fact(self, atom: AspFunction) -> None:
+        self.asp_problem.append(f"{atom.to_str(self.quoted)}.")
+
+    def pkg_fact(self, pkg_name: str, atom: AspFunction) -> None:
+        """Fast helper for ``pkg_fact(<pkg_name>, <atom>)``"""
+        quoted = self.quoted
+        self.asp_problem.append(f"pkg_fact({quote(pkg_name, quoted)},{atom.to_str(quoted)}).")
+
+    def condition_facts(
+        self,
+        pkg_name: str,
+        condition_id: int,
+        trigger_id: int,
+        msg: Optional[str],
+        effect_id: Optional[int] = None,
+    ) -> None:
+        """Add the facts of a condition: the package that declares it, the reason for it, what
+        triggers it and, if there is one, the effect it has::
+
+            pkg_fact(P,condition(C)).
+            condition_reason(C,M).
+            pkg_fact(P,condition_trigger(C,T)).
+            pkg_fact(P,condition_effect(C,E)).
+        """
+        quoted = self.quoted
+        name = quote(pkg_name, quoted)
+        reason = quote_once(msg) if type(msg) is str else asp_argument(msg, quoted)
+        problem = self.asp_problem
+        problem.append(f"pkg_fact({name},condition({condition_id})).")
+        problem.append(f"condition_reason({condition_id},{reason}).")
+        problem.append(f"pkg_fact({name},condition_trigger({condition_id},{trigger_id})).")
+        if effect_id is not None:
+            problem.append(f"pkg_fact({name},condition_effect({condition_id},{effect_id})).")
+
+    def trigger_facts(
+        self, pkg_name: str, trigger_id: int, spec_str: str, requirements: List[AspFunction]
+    ) -> None:
+        """Add the facts of a trigger: its id, the spec it stands for, and the clauses of that
+        spec as its requirements, followed by a blank line::
+
+            pkg_fact(P,trigger_id(T)).
+            pkg_fact(P,trigger_msg(S)).
+            condition_requirement(T,<the arguments of a clause>).
+        """
+        quoted = self.quoted
+        name = quote(pkg_name, quoted)
+        problem = self.asp_problem
+        problem.append(f"pkg_fact({name},trigger_id({trigger_id})).")
+        problem.append(f"pkg_fact({name},trigger_msg({quote_once(spec_str)})).")
+        for clause in requirements:
+            problem.append(f"condition_requirement({trigger_id},{clause.args_str(quoted)}).")
+        problem.append("")
+
+    def effect_facts(
+        self, pkg_name: str, effect_id: int, spec_str: str, requirements: List[AspFunction]
+    ) -> None:
+        """Add the facts of an effect: its id, the spec it stands for, and the clauses of that
+        spec as the constraints it imposes, followed by a blank line::
+
+            pkg_fact(P,effect_id(E)).
+            pkg_fact(P,effect_msg(S)).
+            imposed_constraint(E,<the arguments of a clause>).
+        """
+        quoted = self.quoted
+        name = quote(pkg_name, quoted)
+        problem = self.asp_problem
+        problem.append(f"pkg_fact({name},effect_id({effect_id})).")
+        problem.append(f"pkg_fact({name},effect_msg({quote_once(spec_str)})).")
+        for clause in requirements:
+            problem.append(f"imposed_constraint({effect_id},{clause.args_str(quoted)}).")
+        problem.append("")
+
+    def append(self, rule: str) -> None:
+        self.asp_problem.append(rule)
+
+    def title(self, header: str, char: str) -> None:
+        sep = char * 76
+        self.newline()
+        self.asp_problem.append(f"%{sep}")
+        self.asp_problem.append(f"% {header}")
+        self.asp_problem.append(f"%{sep}")
+
+    def h1(self, header: str) -> None:
+        self.title(header, "=")
+
+    def h2(self, header: str) -> None:
+        self.title(header, "-")
+
+    def h3(self, header: str):
+        self.asp_problem.append(f"% {header}")
+
+    def newline(self):
+        self.asp_problem.append("")
+
+
+def possible_compilers(
+    *, context: "spack.context.SpackContext"
+) -> Tuple[Set["spack.spec.Spec"], Set["spack.spec.Spec"]]:
+    result, rejected = set(), set()
+
+    cache = FileCompilerCache(context.misc_cache)
+    # Compilers defined in configuration
+    for c in spack.compilers.config.all_compilers_from(context.config, repo=context.repo):
+        detector = CompilerPropertyDetector(c, repo=context.repo, cache=cache)
+        if spack.platforms.using_libc_compatibility() and not c_compiler_runs(detector):
+            rejected.add(c)
+            try:
+                compiler = c.extra_attributes["compilers"]["c"]
+                tty.debug(
+                    f"the C compiler {compiler} does not exist, or does not run correctly."
+                    f" The compiler {c} will not be used during concretization."
+                )
+            except KeyError:
+                tty.debug(f"the spec {c} does not provide a C compiler.")
+
+            continue
+
+        if spack.platforms.using_libc_compatibility() and not detector.default_libc():
+            rejected.add(c)
+            warnings.warn(
+                f"cannot detect libc from {c}. The compiler will not be used "
+                f"during concretization."
+            )
+            continue
+
+        if c in result:
+            tty.debug(f"[{__name__}] duplicate {c.long_spec} compiler found")
+            continue
+
+        result.add(c)
+
+    # Compilers from the local store
+    supported_compilers = spack.compilers.config.supported_compilers(repo=context.repo)
+    for pkg_name in supported_compilers:
+        result.update(context.store.db.query(pkg_name))
+
+    return result, rejected
+
+
+FunctionTupleT = Tuple[str, Tuple[Union[str, NodeId], ...]]
+
+
+class SpecBuilder:
+    """Class with actions to rebuild a spec from ASP results."""
+
+    #: Regex for attributes that don't need actions b/c they aren't used to construct specs.
+    ignored_attributes = re.compile(
+        "|".join(
+            [
+                r"^.*_propagate$",
+                r"^.*_satisfies$",
+                r"^.*_set$",
+                r"^compatible_libc$",
+                r"^dependency_holds$",
+                r"^package_hash$",
+                r"^root$",
+                r"^uses_virtual$",
+                r"^variant_default_value_from_cli$",
+                r"^virtual_node$",
+                r"^virtual_on_incoming_edges$",
+                r"^virtual_root$",
+            ]
+        )
+    )
+
+    def __init__(self, specs, *, repo: spack.repo.RepoPath, hash_lookup=None):
+        self._specs: Dict[NodeId, spack.spec.Spec] = {}
+        self.repo = repo
+
+        # Matches parent nodes to splice node
+        self._splices: SpliceDict = {}
+
+        # Pass in as arguments reusable specs and plug them in
+        # from this dictionary during reconstruction
+        self._hash_lookup = hash_lookup or ConcreteSpecsByHash()
+
+    def hash(self, node, h):
+        if node not in self._specs:
+            self._specs[node] = self._hash_lookup[h]
+
+    def node(self, node):
+        if node not in self._specs:
+            self._specs[node] = spack.spec.Spec(node.pkg)
+            for flag_type in spack.spec.FlagMap.valid_compiler_flags():
+                self._specs[node].compiler_flags[flag_type] = []
+
+    def _arch(self, node):
+        arch = self._specs[node].architecture
+        if not arch:
+            arch = spack.spec.ArchSpec()
+            self._specs[node].architecture = arch
+        return arch
+
+    def namespace(self, node, namespace):
+        self._specs[node].namespace = namespace
+
+    def node_platform(self, node, platform):
+        self._arch(node).platform = platform
+
+    def node_os(self, node, os):
+        self._arch(node).os = os
+
+    def node_target(self, node, target):
+        self._arch(node).target = target
+
+    def variant_selected(self, node, name: str, value: str, variant_type: str, variant_id):
+        spec = self._specs[node]
+        variant = spec.variants.get(name)
+        if not variant:
+            spec.variants.set(vt.VariantValue.from_concretizer(name, value, variant_type))
+        else:
+            assert variant_type == "multi", (
+                f"Can't have multiple values for single-valued variant: "
+                f"{node}, {name}, {value}, {variant_type}, {variant_id}"
+            )
+            variant.append(value)
+
+    def version(self, node, version):
+        self._specs[node].versions = vn.VersionList([vn.Version(version)])
+
+    def node_flag(self, node, node_flag):
+        self._specs[node].compiler_flags.add_flag(
+            node_flag.flag_type, node_flag.flag, False, node_flag.flag_group, node_flag.source
+        )
+
+    def depends_on(self, parent_node, dependency_node, type):
+        dependency_spec = self._specs[dependency_node]
+        depflag = dt.flag_from_string(type)
+        self._specs[parent_node].add_dependency_edge(dependency_spec, depflag=depflag, virtuals=())
+
+    def virtual_on_edge(self, parent_node, provider_node, virtual):
+        dependencies = self._specs[parent_node].edges_to_dependencies(name=(provider_node.pkg))
+        provider_spec = self._specs[provider_node]
+        dependencies = [x for x in dependencies if id(x.spec) == id(provider_spec)]
+        assert len(dependencies) == 1, f"{virtual}: {provider_node.pkg}"
+        dependencies[0].update_virtuals(virtual)
+
+    def splice_at_hash(
+        self, parent_node: NodeId, splice_node: NodeId, child_name: str, child_hash: str
+    ):
+        parent_spec = self._specs[parent_node]
+        splice_spec = self._specs[splice_node]
+        splice = spack.solver.splicing.Splice(
+            splice_spec, child_name=child_name, child_hash=child_hash
+        )
+        self._splices.setdefault(parent_spec, []).append(splice)
+
+    def build_specs(self, function_tuples: List[FunctionTupleT]) -> SpecDict:
+        """Reassemble Spec objects from the solve results."""
+
+        attr_key = {
+            # hash attributes are handled first, since they imply entire concrete specs
+            "hash": -5,
+            # node attributes are handled next, since they instantiate nodes
+            "node": -4,
+            # evaluated last, so all nodes are fully constructed
+            "virtual_on_edge": 2,
+        }
+
+        # Sort functions so that directives building objects are called in the right order
+        function_tuples.sort(key=lambda x: attr_key.get(x[0], 0))
+        self._specs = {}
+        for name, args in function_tuples:
+            if SpecBuilder.ignored_attributes.match(name):
+                continue
+
+            action = getattr(self, name, None)
+
+            # print out unknown actions so we can display them for debugging
+            if not action:
+                msg = f'UNKNOWN SYMBOL: attr("{name}", {", ".join(str(a) for a in args)})'
+                tty.debug(msg)
+                continue
+
+            msg = (
+                "Internal Error: Uncallable action found in asp.py.  Please report to the spack"
+                " maintainers."
+            )
+            assert action and callable(action), msg
+
+            # ignore predicates on virtual packages, as they're used for
+            # solving but don't construct anything. Do not ignore error
+            # predicates on virtual packages.
+            if name != "error":
+                node = args[0]
+                assert isinstance(node, NodeId), (
+                    f"internal solver error: expected a node, but got a {type(args[0])}. "
+                    "Please report a bug at https://github.com/spack/spack/issues"
+                )
+
+                pkg = node.pkg
+                if self.repo.is_virtual(pkg):
+                    continue
+
+                # if we've already gotten a concrete spec for this pkg, we're done, unless
+                # we're splicing. `splice_at_hash()` is the only action we call on concrete specs.
+                spec = self._specs.get(node)
+                if spec and spec.concrete and name != "splice_at_hash":
+                    continue
+
+            action(*args)
+
+        # apply post-solve concretization steps to specs in the result
+        post_process_fresh_solve(self._specs, self._splices)
+
+        return self._specs
+
+
+def reorder_flags(specs: SpecDict) -> None:
+    """For each spec, determine the order of compiler flags applied to it.
+
+    The solver determines which flags are on nodes; this routine
+    imposes order afterwards. The order is:
+
+    1. Flags applied in compiler definitions should come first
+    2. Flags applied by dependents are ordered topologically (with a
+       dependency on ``traverse`` to resolve the partial order into a
+       stable total order)
+    3. Flags from requirements are then applied (requirements always
+       come from the package and never a parent)
+    4. Command-line flags should come last
+
+    Additionally, for each source (requirements, compiler, command line, and
+    dependents), flags from that source should retain their order and grouping:
+    e.g. for ``y cflags="-z -a"`` ``-z`` and ``-a`` should never have any intervening
+    flags inserted, and should always appear in that order.
+    """
+    for node, spec in specs.items():
+        # Reused specs are concrete, and keep the flag order they were built with
+        if spec.concrete:
+            continue
+
+        # if bootstrapping, compiler is not in config and has no flags
+        flagmap_from_compiler = {
+            flag_type: [x for x in values if x.source == "compiler"]
+            for flag_type, values in spec.compiler_flags.items()
+        }
+
+        flagmap_from_cli = {}
+        for flag_type, values in spec.compiler_flags.items():
+            if not values:
+                continue
+
+            flags = [x for x in values if x.source == "literal"]
+            if not flags:
+                continue
+
+            # For compiler flags from literal specs, reorder any flags to
+            # the input order from flag.flag_group
+            flagmap_from_cli[flag_type] = _reorder_flags(flags)
+
+        # For flags that are applied by dependents, put flags from parents
+        # before children; we depend on the stability of traverse() to
+        # achieve a stable flag order for flags introduced in this manner.
+
+        # Traversal is skipped for nodes without flags, which never read it.
+        topo_order: List[str] = []
+        if any(spec.compiler_flags.values()):
+            topo_order = [s.name for s in spec.traverse(order="post", direction="parents")]
+
+        for flag_type in spec.compiler_flags.valid_compiler_flags():
+            ordered_flags: List[str] = []
+
+            # 1. Put compiler flags first
+            from_compiler = tuple(flagmap_from_compiler.get(flag_type, []))
+            extend_flag_list(ordered_flags, from_compiler)
+
+            # 2. Add all sources (the compiler is one of them, so skip any
+            # flag group that matches it exactly)
+            flag_groups = set()
+            for flag in spec.compiler_flags.get(flag_type, []):
+                flag_groups.add(
+                    spack.spec.CompilerFlag(
+                        flag.flag_group,
+                        propagate=flag.propagate,
+                        flag_group=flag.flag_group,
+                        source=flag.source,
+                    )
+                )
+
+            # If for x->y, x has multiple depends_on declarations that
+            # are activated, and each adds cflags to y, we fall back on
+            # alphabetical ordering to maintain a total order
+            lex_order = list(sorted(flag_groups))
+
+            def _order_index(flag_group):
+                source = flag_group.source
+                # Note: if 'require: ^dependency cflags=...' is ever possible,
+                # this will topologically sort for require as well
+                type_index, pkg_source = ConstraintOrigin.strip_type_suffix(source)
+                if pkg_source in topo_order:
+                    major_index = topo_order.index(pkg_source)
+                    minor_index = lex_order.index(flag_group)
+                else:
+                    major_index = len(topo_order) + lex_order.index(flag_group)
+                    minor_index = 0
+                return (type_index, major_index, minor_index)
+
+            prioritized_groups = sorted(flag_groups, key=lambda x: _order_index(x))
+
+            for grp in prioritized_groups:
+                grp_flags = tuple(
+                    x for (x, y) in spack.compilers.flags.tokenize_flags(grp.flag_group)
+                )
+                if grp_flags == from_compiler:
+                    continue
+                as_compiler_flags = [
+                    spack.spec.CompilerFlag(
+                        x, propagate=grp.propagate, flag_group=grp.flag_group, source=grp.source
+                    )
+                    for x in grp_flags
+                ]
+                extend_flag_list(ordered_flags, as_compiler_flags)
+
+            # 3. Now put cmd-line flags last
+            if flag_type in flagmap_from_cli:
+                extend_flag_list(ordered_flags, flagmap_from_cli[flag_type])
+
+            compiler_flags = spec.compiler_flags.get(flag_type, [])
+            msg = f"{set(compiler_flags)} does not equal {set(ordered_flags)}"
+            assert set(compiler_flags) == set(ordered_flags), msg
+
+            spec.compiler_flags.update({flag_type: ordered_flags})
+
+
+def post_process_fresh_solve(specs: SpecDict, splices: Optional[SpliceDict]) -> None:
+    """Post-processing steps that need information collected while building specs from the
+    solver's answer (flag ordering, splice data).
+
+    This method updates the SpecDict in place.
+    """
+    # fix flags after all specs are constructed
+    reorder_flags(specs)
+
+    # Only attempt to resolve automatic splices if the solver produced any
+    if splices:
+        resolved_splices = spack.solver.splicing._resolve_collected_splices(
+            list(specs.values()), splices
+        )
+        new_specs = {}
+        for node, spec in specs.items():
+            new_specs[node] = resolved_splices.get(spec, spec)
+
+        specs.clear()
+        specs.update(new_specs)
+
+
+def post_process_concretization_result(
+    specs: SpecDict, *, context: "spack.context.SpackContext"
+) -> None:
+    """Update concretization results after *every* concretization, even cached ones.
+
+    These post-steps depend on package information like patches, package hash, etc. They
+    must be run even on cached concretizations, as the information they update may have
+    changed since the original solve.
+
+    This method updates the SpecDict in place.
+
+    """
+    # The DAG is structurally complete, but still abstract. For node-local mutations that are
+    # conditional on (direct) dependencies, such as ``patch("...", when="%gcc")`` as well as
+    # ``dev_path``, we need to mark edges direct so that satisfies considers them as direct.
+    for s in specs.values():
+        if not s.concrete:
+            for edge in s.edges_to_dependencies():
+                edge.direct = True
+
+    # note that we can't use set() to unique the roots here, because the specs aren't
+    # complete, and the hash function will loop forever.
+    roots = [spec.root for spec in specs.values()]
+    roots = {id(r): r for r in roots}
+
+    # ``when="^mpi@2:"`` needs frozen virtuals; ``provides`` when clauses need direct edges
+    spack.repo.freeze_provided_virtuals(roots.values(), repo=context.repo)
+
+    for root in roots.values():
+        spack.spec._inject_patches_variant(root, repo=context.repo)
+
+    for s in specs.values():
+        # Add external paths to specs with just external modules
+        _ensure_external_path_if_external(s, repo=context.repo)
+        _develop_specs_from_env(s, active_environment(), config=context.config)
+
+        # check for commits must happen after all version adaptations are complete
+        _specs_with_commits(s, repo=context.repo)
+
+    # mark concrete and assign hashes to all specs in the solve
+    spack.spec.assign_hashes(roots.values(), repo=context.repo)
+
+    # Unify hashes (this is to avoid duplicates of runtimes and compilers)
+    unifier = ConcreteSpecsByHash()
+    keys = list(specs)
+    for key in keys:
+        current_spec = specs[key]
+        unifier.add(current_spec)
+        specs[key] = unifier[current_spec.dag_hash()]
+
+    # needs to happen after assign_hashes, as it looks up hashes
+    _ensure_no_deprecated(specs.values(), store=context.store)
+
+    new_specs = execute_explicit_splices(specs, context=context)
+    specs.clear()
+    specs.update(new_specs)
+
+
+def execute_explicit_splices(
+    specs: SpecDict, *, context: "spack.context.SpackContext"
+) -> SpecDict:
+    splice_config = context.config.get("concretizer:splice:explicit", [])
+    splice_triples = []
+    for splice_set in splice_config:
+        target = splice_set["target"]
+        replacement = spack.spec.Spec(splice_set["replacement"])
+
+        if not replacement.abstract_hash:
+            location = getattr(splice_set["replacement"], "_start_mark", " at unknown line number")
+            msg = f"Explicit splice replacement '{replacement}' does not include a hash.\n"
+            msg += f"{location}\n\n"
+            msg += "    Splice replacements must be specified by hash"
+            raise InvalidSpliceError(msg)
+
+        transitive = splice_set.get("transitive", False)
+        splice_triples.append((target, replacement, transitive))
+
+    new_specs = {}
+    for key, spec in specs.items():
+        current_spec = spec
+        for target, replacement, transitive in splice_triples:
+            if target in current_spec:
+                # matches root or non-root
+                # e.g. mvapich2%gcc
+
+                # The first iteration, we need to replace the abstract hash
+                if not replacement.concrete:
+                    spack.hash_lookup.replace_hash(replacement, context=context)
+                current_spec = current_spec.splice(replacement, transitive)
+        new_key = NodeId(id=key.id, pkg=current_spec.name)
+        new_specs[new_key] = current_spec
+
+    return new_specs
+
+
+def _specs_with_commits(spec, *, repo: spack.repo.RepoPath):
+    pkg_class = repo.get_pkg_class(spec.fullname)
+    if not pkg_class.needs_commit(spec.version):
+        return
+
+    if isinstance(spec.version, vn.GitVersion):
+        if "commit" not in spec.variants and spec.version.commit_sha:
+            spec.variants.set(vt.SingleValuedVariant("commit", spec.version.commit_sha))
+
+    pkg_class._resolve_git_provenance(spec)
+
+    if "commit" not in spec.variants:
+        if not spec.is_develop:
+            tty.warn(
+                f"Unable to resolve the git commit for {spec.name}. "
+                "An installation of this binary won't have complete binary provenance."
+            )
+        return
+
+    # check integrity of user specified commit shas
+    invalid_commit_msg = (
+        f"Internal Error: {spec.name}'s assigned commit {spec.variants['commit'].value}"
+        " does not meet commit syntax requirements."
+    )
+    assert vn.is_git_commit_sha(spec.variants["commit"].value), invalid_commit_msg
+
+
+def _ensure_no_deprecated(specs: Iterable[spack.spec.Spec], *, store: "spack.store.Store") -> None:
+    """Raise if any spec in the DAGs of ``specs`` is deprecated in the store.
+
+    Raises:
+        spack.spec.SpecDeprecatedError: if any deprecated spec is found
+    """
+    deprecated = []
+    with store.db.read_transaction():
+        for x in spack.traverse.traverse_nodes(list(specs)):
+            _, rec = store.db.query_by_spec_hash(x.dag_hash())
+            if rec and rec.deprecated_for:
+                deprecated.append(rec)
+    if deprecated:
+        msg = "\n    The following specs have been deprecated"
+        msg += " in favor of specs with the hashes shown:\n"
+        for rec in deprecated:
+            msg += "        %s  --> %s\n" % (rec.spec, rec.deprecated_for)
+        msg += "\n"
+        msg += "    For each package listed, choose another spec\n"
+        raise spack.spec.SpecDeprecatedError(msg)
+
+
+def _ensure_external_path_if_external(spec: spack.spec.Spec, *, repo: spack.repo.RepoPath) -> None:
+    if not spec.external_modules or spec.external_path:
+        return
+
+    # Get the path from the module the package can override the default
+    # (this is mostly needed for Cray)
+    pkg_cls = repo.get_pkg_class(spec.name)
+    package = pkg_cls(spec)
+    spec.external_path = getattr(package, "external_prefix", None) or md.path_from_modules(
+        spec.external_modules
+    )
+
+
+def _develop_specs_from_env(spec, env, *, config: spack.config.Configuration):
+    dev_info = env.dev_specs_from(config).get(spec.name, {}) if env else {}
+    if not dev_info:
+        return
+
+    path = spack.config.canonicalize_path(dev_info["path"], default_wd=env.path, config=config)
+
+    if "dev_path" in spec.variants:
+        error_msg = (
+            "Internal Error: The dev_path for spec {name} is not connected to a valid environment"
+            "path. Please note that develop specs can only be used inside an environment"
+            "These paths should be the same:\n\tdev_path:{dev_path}\n\tenv_based_path:{env_path}"
+        ).format(name=spec.name, dev_path=spec.variants["dev_path"], env_path=path)
+
+        assert spec.variants["dev_path"].value == path, error_msg
+    else:
+        spec.variants.setdefault("dev_path", vt.SingleValuedVariant("dev_path", path))
+
+    assert spec.satisfies(dev_info["spec"])
+
+
+def _resolve_input_specs(
+    specs: Sequence[spack.spec.Spec], *, context: "spack.context.SpackContext"
+) -> List[spack.spec.Spec]:
+    """Replace ``/hash`` references by the specs they refer to, and assign git ref versions."""
+    return [
+        spack.version.git_ref_lookup.assign_git_versions(
+            spack.hash_lookup.lookup_hash(s, context=context),
+            repo=context.repo,
+            misc_cache=context.misc_cache,
+            config=context.config,
+        )
+        for s in specs
+    ]
+
+
+class Solver:
+    """This is the main external interface class for solving.
+
+    It manages solver configuration and preferences in one place. It sets up the solve
+    and passes the setup method to the driver, as well.
+    """
+
+    def __init__(
+        self,
+        *,
+        context: "spack.context.SpackContext",
+        specs_factory: Optional[SpecFiltersFactory] = None,
+    ):
+        self.context = context
+
+        cache_root = self.context.config.get("concretizer:concretization_cache:url", None)
+        if cache_root is None:
+            cache_root = os.path.join(
+                spack.caches.misc_cache_location(config=self.context.config), "concretization"
+            )
+        self._conc_cache = ConcretizationCache(
+            root=spack.config.canonicalize_path(cache_root, config=self.context.config),
+            entry_limit=self.context.config.get(
+                "concretizer:concretization_cache:entry_limit", 1000
+            ),
+        )
+        self.driver = PyclingoDriver(conc_cache=self._conc_cache)
+
+        # Compute packages configuration with implicit externals once and reuse it
+        self.packages_with_externals = (
+            spack.externals_config.external_config_with_implicit_externals(self.context)
+        )
+        self.selector = ReusableSpecsSelector(
+            context=self.context,
+            factory=specs_factory,
+            packages_with_externals=self.packages_with_externals,
+        )
+
+    @staticmethod
+    def _extract_concrete_specs(specs: Sequence[spack.spec.Spec]) -> List[spack.spec.Spec]:
+        return [s for s in spack.traverse.traverse_nodes(specs) if s.concrete]
+
+    def solve_with_stats(
+        self,
+        specs: Sequence[spack.spec.Spec],
+        out: Optional[IO[str]] = None,
+        timers: bool = False,
+        stats: bool = False,
+        tests: "spack.concretize.TestsType" = False,
+        setup_only: bool = False,
+    ) -> Tuple[Result, Optional[spack.util.timer.Timer], Optional[Dict]]:
+        """
+        Concretize a set of specs and track the timing and statistics for the solve
+
+        Arguments:
+          specs: List of ``Spec`` objects to solve for.
+          out: Optionally write the generate ASP program to a file-like object.
+          timers: Print out coarse timers for different solve phases.
+          stats: Print out detailed stats from clingo.
+          tests: If True, concretize test dependencies for all packages.
+            If a tuple of package names, concretize test dependencies for named
+            packages (defaults to False: do not concretize test dependencies).
+          setup_only: if True, stop after setup and don't solve (default False).
+        """
+        specs = _resolve_input_specs(specs, context=self.context)
+        # One policy per solve, shared by the reuse filter and the setup, so both read the
+        # 'packages' configuration exactly once and cannot disagree
+        policy = spack.deprecation.Policy.from_config(
+            self.context.config, repo=self.context.repo, warn_on_legacy=True
+        )
+        reusable_specs = self._extract_concrete_specs(specs)
+        reusable_specs.extend(self.selector.reusable_specs(specs, policy=policy))
+        setup = SpackSolverSetup(tests=tests, context=self.context, deprecation_policy=policy)
+        output = OutputConfiguration(timers=timers, stats=stats, out=out, setup_only=setup_only)
+
+        result = self.driver.solve(
+            setup,
+            specs,
+            reuse=reusable_specs,
+            packages_with_externals=self.packages_with_externals,
+            output=output,
+        )
+        return result
+
+    def solve(self, specs: Sequence[spack.spec.Spec], **kwargs) -> Result:
+        """
+        Convenience function for concretizing a set of specs and ignoring timing
+        and statistics. Uses the same kwargs as solve_with_stats.
+        """
+        # Check upfront that the variants are admissible
+        result, _, _ = self.solve_with_stats(specs, **kwargs)
+        return result
+
+    def solve_in_rounds(
+        self,
+        specs: Sequence[spack.spec.Spec],
+        out: Optional[IO[str]] = None,
+        timers: bool = False,
+        stats: bool = False,
+        tests: "spack.concretize.TestsType" = False,
+    ) -> Generator[Result, None, None]:
+        """Solve for a stable model of specs in multiple rounds.
+
+        This relaxes the assumption of solve that everything must be consistent and
+        solvable in a single round. Each round tries to maximize the reuse of specs
+        from previous rounds.
+
+        The function is a generator that yields the result of each round.
+
+        Arguments:
+            specs (list): list of Specs to solve.
+            out: Optionally write the generate ASP program to a file-like object.
+            timers (bool): print timing if set to True
+            stats (bool): print internal statistics if set to True
+            tests (bool): add test dependencies to the solve
+        """
+        # "when_possible" requires at least one literal to be solved, so an empty input is unsat
+        if not specs:
+            return
+
+        specs = _resolve_input_specs(specs, context=self.context)
+        policy = spack.deprecation.Policy.from_config(
+            self.context.config, repo=self.context.repo, warn_on_legacy=True
+        )
+        reusable_specs = self._extract_concrete_specs(specs)
+        reusable_specs.extend(self.selector.reusable_specs(specs, policy=policy))
+        setup = SpackSolverSetup(tests=tests, context=self.context, deprecation_policy=policy)
+
+        # Tell clingo that we don't have to solve all the inputs at once
+        setup.concretize_everything = False
+
+        input_specs = specs
+        output = OutputConfiguration(timers=timers, stats=stats, out=out, setup_only=False)
+        while True:
+            result, _, _ = self.driver.solve(
+                setup,
+                input_specs,
+                reuse=reusable_specs,
+                packages_with_externals=self.packages_with_externals,
+                output=output,
+            )
+            yield result
+
+            # If we don't have unsolved specs we are done
+            if not result.unsolved_specs:
+                break
+
+            if not result.specs:
+                # This is also a problem: no specs were solved for, which means we would be in a
+                # loop if we tried again
+                raise OutputDoesNotSatisfyInputError(result.unsolved_specs)
+
+            input_specs = [x for (x, y) in result.unsolved_specs]
+            for spec in result.specs:
+                reusable_specs.extend(spec.traverse())
+
+
+class _SkipConcreteVisitor(traverse.BaseVisitor):
+    """Visitor that trims edges between two concrete nodes."""
+
+    def neighbors(self, item):
+        if item.edge.spec.concrete:
+            return []
+        return super().neighbors(item)
+
+
+def _check_unknown_virtuals_in_input_specs(
+    specs: Sequence[spack.spec.Spec], *, repo: spack.repo.RepoPath
+) -> None:
+    """Raise if any edge in *specs* requires a virtual that does not exist in the repository."""
+    errors = []
+    for root in specs:
+        root_edges = traverse.with_artificial_edges([root])
+        visitor = traverse.CoverNodesVisitor(_SkipConcreteVisitor())
+        for edge in traverse.traverse_breadth_first_edges_generator(root_edges, visitor):
+            for virtual in edge.virtuals:
+                if not repo.is_virtual(virtual):
+                    errors.append(f"'{virtual}' in '{root}' is not a known virtual package")
+    if not errors:
+        return
+    if len(errors) == 1:
+        raise spack.error.InvalidVirtualOnEdgeError(errors[0])
+    details = "\n".join(f"    {idx}. {msg}" for idx, msg in enumerate(errors, 1))
+    raise spack.error.InvalidVirtualOnEdgeError(
+        f"unknown virtuals have been found in input specs:\n{details}"
+    )

@@ -1,401 +1,475 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
 """
 This test checks the binary packaging infrastructure
 """
-import os
-import stat
-import sys
-import shutil
-import pytest
+
 import argparse
+import os
+import pathlib
+import platform
+import shutil
+import urllib.error
+from collections import OrderedDict
 
-from llnl.util.filesystem import mkdirp
+import pytest
 
-import spack.repo
-import spack.store
-import spack.binary_distribution as bindist
-import spack.cmd.buildcache as buildcache
-from spack.spec import Spec
+import spack.binary_distribution
+import spack.cmd.mirror
+import spack.concretize
+import spack.error
+import spack.fetch_strategy
+import spack.package_base
+import spack.stage
+import spack.util.gpg
+import spack.util.url as url_util
+from spack.cmd import buildcache
+from spack.config import Configuration
+from spack.fetch_strategy import URLFetchStrategy
+from spack.old_installer import PackageInstaller
 from spack.paths import mock_gpg_keys_path
-from spack.fetch_strategy import URLFetchStrategy, FetchStrategyComposite
-from spack.util.executable import ProcessError
-from spack.relocate import needs_binary_relocation, needs_text_relocation
-from spack.relocate import strings_contains_installroot
-from spack.relocate import get_patchelf, relocate_text, relocate_links
-from spack.relocate import substitute_rpath, get_relative_rpaths
-from spack.relocate import macho_replace_paths, macho_make_paths_relative
-from spack.relocate import modify_macho_object, macho_get_paths
+from spack.relocate import _macho_find_paths, relocate_links, relocate_text
+from spack.util import filesystem as fs
+from spack.util.filesystem import readlink, symlink
+
+pytestmark = pytest.mark.not_on_windows("does not run on windows")
 
 
-@pytest.fixture(scope='function')
-def testing_gpg_directory(tmpdir):
-    old_gpg_path = spack.util.gpg.GNUPGHOME
-    spack.util.gpg.GNUPGHOME = str(tmpdir.join('gpg'))
-    yield
-    spack.util.gpg.GNUPGHOME = old_gpg_path
-
-
-def has_gnupg2():
-    try:
-        spack.util.gpg.Gpg.gpg()('--version', output=os.devnull)
-        return True
-    except ProcessError:
-        return False
-
-
-def fake_fetchify(url, pkg):
-    """Fake the URL for a package so it downloads from a file."""
-    fetcher = FetchStrategyComposite()
-    fetcher.append(URLFetchStrategy(url))
-    pkg.fetcher = fetcher
-
-
-@pytest.mark.usefixtures('install_mockery', 'testing_gpg_directory')
-def test_buildcache(mock_archive, tmpdir):
-    # tweak patchelf to only do a download
-    spec = Spec("patchelf")
-    spec.concretize()
-    pkg = spack.repo.get(spec)
-    fake_fetchify(pkg.fetcher, pkg)
-    mkdirp(os.path.join(pkg.prefix, "bin"))
-    patchelfscr = os.path.join(pkg.prefix, "bin", "patchelf")
-    f = open(patchelfscr, 'w')
-    body = """#!/bin/bash
-echo $PATH"""
-    f.write(body)
-    f.close()
-    st = os.stat(patchelfscr)
-    os.chmod(patchelfscr, st.st_mode | stat.S_IEXEC)
-
-    # Install the test package
-    spec = Spec('trivial-install-test-package')
-    spec.concretize()
-    assert spec.concrete
-    pkg = spec.package
-    fake_fetchify(mock_archive.url, pkg)
-    pkg.do_install()
-    pkghash = '/' + spec.dag_hash(7)
+@pytest.mark.usefixtures("install_mockery", "mock_gnupghome")
+def test_buildcache(
+    mock_archive, tmp_path: pathlib.Path, monkeypatch, mutable_config: Configuration
+):
+    # Install a test package
+    spec = spack.concretize.concretize_one("trivial-install-test-package")
+    monkeypatch.setattr(spec.package, "fetcher", URLFetchStrategy(url=mock_archive.url))
+    PackageInstaller([spec.package], explicit=True).install()
+    pkghash = "/" + str(spec.dag_hash(7))
 
     # Put some non-relocatable file in there
-    filename = os.path.join(spec.prefix, "dummy.txt")
-    with open(filename, "w") as script:
-        script.write(spec.prefix)
+    dummy_txt = pathlib.Path(spec.prefix) / "dummy.txt"
+    dummy_txt.write_text(spec.prefix)
 
     # Create an absolute symlink
     linkname = os.path.join(spec.prefix, "link_to_dummy.txt")
-    os.symlink(filename, linkname)
+    symlink(dummy_txt, linkname)
 
-    # Create the build cache  and
-    # put it directly into the mirror
-    mirror_path = os.path.join(str(tmpdir), 'test-mirror')
-    spack.mirror.create(mirror_path, specs=[])
+    # Create the build cache and put it directly into the mirror
+    mirror_path = str(tmp_path / "test-mirror")
+    spack.cmd.mirror.create(mirror_path, specs=[])
 
     # register mirror with spack config
-    mirrors = {'spack-mirror-test': 'file://' + mirror_path}
-    spack.config.set('mirrors', mirrors)
+    mirrors = {"spack-mirror-test": url_util.path_to_file_url(mirror_path)}
+    mutable_config.set("mirrors", mirrors)
 
-    stage = spack.stage.Stage(
-        mirrors['spack-mirror-test'], name="build_cache", keep=True)
-    stage.create()
+    with spack.stage.stage_from_config(
+        mirrors["spack-mirror-test"], name="build_cache", keep=True, config=mutable_config
+    ):
+        parser = argparse.ArgumentParser()
+        buildcache.setup_parser(parser)
 
-    # setup argument parser
-    parser = argparse.ArgumentParser()
-    buildcache.setup_parser(parser)
+        create_args = ["create", "-f", "--rebuild-index", mirror_path, pkghash]
+        # Create a private key to sign package with if gpg2 available
+        spack.util.gpg.create(
+            name="test key 1",
+            expires="0",
+            email="spack@googlegroups.com",
+            comment="Spack test key",
+        )
 
-    # Create a private key to sign package with if gpg2 available
-    if has_gnupg2():
-        spack.util.gpg.Gpg.create(name='test key 1', expires='0',
-                                  email='spack@googlegroups.com',
-                                  comment='Spack test key')
-        # Create build cache with signing
-        args = parser.parse_args(['create', '-d', mirror_path, str(spec)])
+        args = parser.parse_args(create_args)
+        buildcache.buildcache(parser, args)
+        # trigger overwrite warning
         buildcache.buildcache(parser, args)
 
         # Uninstall the package
-        pkg.do_uninstall(force=True)
+        spec.package.do_uninstall(force=True)
 
-        # test overwrite install
-        args = parser.parse_args(['install', '-f', str(pkghash)])
+        install_args = ["install", "-f", pkghash]
+        args = parser.parse_args(install_args)
+        # Test install
         buildcache.buildcache(parser, args)
 
         files = os.listdir(spec.prefix)
-        assert 'link_to_dummy.txt' in files
-        assert 'dummy.txt' in files
-        assert os.path.realpath(
-            os.path.join(spec.prefix, 'link_to_dummy.txt')
-        ) == os.path.realpath(os.path.join(spec.prefix, 'dummy.txt'))
 
-        # create build cache with relative path and signing
-        args = parser.parse_args(
-            ['create', '-d', mirror_path, '-f', '-r', str(spec)])
+        assert "link_to_dummy.txt" in files
+        assert "dummy.txt" in files
+
+        # Validate the relocation information
+        buildinfo = spack.binary_distribution.read_buildinfo_file(spec.prefix)
+        assert buildinfo["relocate_textfiles"] == ["dummy.txt"]
+        assert buildinfo["relocate_links"] == ["link_to_dummy.txt"]
+
+        args = parser.parse_args(["keys"])
         buildcache.buildcache(parser, args)
 
-        # Uninstall the package
-        pkg.do_uninstall(force=True)
-
-        # install build cache with verification
-        args = parser.parse_args(['install', str(spec)])
-        buildcache.install_tarball(spec, args)
-
-        # test overwrite install
-        args = parser.parse_args(['install', '-f', str(pkghash)])
+        args = parser.parse_args(["list"])
         buildcache.buildcache(parser, args)
 
-        files = os.listdir(spec.prefix)
-        assert 'link_to_dummy.txt' in files
-        assert 'dummy.txt' in files
-        assert os.path.realpath(
-            os.path.join(spec.prefix, 'link_to_dummy.txt')
-        ) == os.path.realpath(os.path.join(spec.prefix, 'dummy.txt'))
-
-    else:
-        # create build cache without signing
-        args = parser.parse_args(
-            ['create', '-d', mirror_path, '-f', '-u', str(spec)])
+        args = parser.parse_args(["list"])
         buildcache.buildcache(parser, args)
 
-        # Uninstall the package
-        pkg.do_uninstall(force=True)
-
-        # install build cache without verification
-        args = parser.parse_args(['install', '-u', str(spec)])
-        buildcache.install_tarball(spec, args)
-
-        files = os.listdir(spec.prefix)
-        assert 'link_to_dummy.txt' in files
-        assert 'dummy.txt' in files
-        assert os.path.realpath(
-            os.path.join(spec.prefix, 'link_to_dummy.txt')
-        ) == os.path.realpath(os.path.join(spec.prefix, 'dummy.txt'))
-
-        # test overwrite install without verification
-        args = parser.parse_args(['install', '-f', '-u', str(pkghash)])
+        args = parser.parse_args(["list", "trivial"])
         buildcache.buildcache(parser, args)
 
-        # create build cache with relative path
-        args = parser.parse_args(
-            ['create', '-d', mirror_path, '-f', '-r', '-u', str(pkghash)])
+        # Copy a key to the mirror to have something to download
+        shutil.copyfile(mock_gpg_keys_path + "/external.key", mirror_path + "/external.key")
+
+        args = parser.parse_args(["keys"])
         buildcache.buildcache(parser, args)
 
-        # Uninstall the package
-        pkg.do_uninstall(force=True)
-
-        # install build cache
-        args = parser.parse_args(['install', '-u', str(spec)])
-        buildcache.install_tarball(spec, args)
-
-        # test overwrite install
-        args = parser.parse_args(['install', '-f', '-u', str(pkghash)])
+        args = parser.parse_args(["keys", "-f"])
         buildcache.buildcache(parser, args)
 
-        files = os.listdir(spec.prefix)
-        assert 'link_to_dummy.txt' in files
-        assert 'dummy.txt' in files
-        assert os.path.realpath(
-            os.path.join(spec.prefix, 'link_to_dummy.txt')
-        ) == os.path.realpath(os.path.join(spec.prefix, 'dummy.txt'))
-
-    # Validate the relocation information
-    buildinfo = bindist.read_buildinfo_file(spec.prefix)
-    assert(buildinfo['relocate_textfiles'] == ['dummy.txt'])
-    assert(buildinfo['relocate_links'] == ['link_to_dummy.txt'])
-
-    args = parser.parse_args(['list'])
-    buildcache.buildcache(parser, args)
-
-    args = parser.parse_args(['list', '-f'])
-    buildcache.buildcache(parser, args)
-
-    args = parser.parse_args(['list', 'trivial'])
-    buildcache.buildcache(parser, args)
-
-    # Copy a key to the mirror to have something to download
-    shutil.copyfile(mock_gpg_keys_path + '/external.key',
-                    mirror_path + '/external.key')
-
-    args = parser.parse_args(['keys'])
-    buildcache.buildcache(parser, args)
-
-    args = parser.parse_args(['keys', '-f'])
-    buildcache.buildcache(parser, args)
-
-    # unregister mirror with spack config
-    mirrors = {}
-    spack.config.set('mirrors', mirrors)
-    shutil.rmtree(mirror_path)
-    stage.destroy()
-
-    # Remove cached binary specs since we deleted the mirror
-    bindist._cached_specs = None
+        args = parser.parse_args(["keys", "-y", "-i", "-t"])
+        buildcache.buildcache(parser, args)
 
 
-def test_relocate_text(tmpdir):
-    with tmpdir.as_cwd():
-        # Validate the text path replacement
-        old_dir = '/home/spack/opt/spack'
-        filename = 'dummy.txt'
-        with open(filename, "w") as script:
-            script.write(old_dir)
-            script.close()
-        filenames = [filename]
-        new_dir = '/opt/rh/devtoolset/'
-        relocate_text(filenames, oldpath=old_dir, newpath=new_dir,
-                      oldprefix=old_dir, newprefix=new_dir)
-        with open(filename, "r")as script:
-            for line in script:
-                assert(new_dir in line)
-        assert(strings_contains_installroot(filename, old_dir) is False)
+def test_relocate_text(tmp_path: pathlib.Path):
+    """Tests that a text file containing the original directory of an installation, can be
+    relocated to a target directory.
+    """
+    original_dir = "/home/spack/opt/spack"
+    relocation_dir = "/opt/rh/devtoolset/"
+    dummy_txt = tmp_path / "dummy.txt"
+    dummy_txt.write_text(original_dir)
+
+    relocate_text([str(dummy_txt)], {original_dir: relocation_dir})
+    text = dummy_txt.read_text()
+
+    assert relocation_dir in text
+    assert original_dir not in text
 
 
-def test_relocate_links(tmpdir):
-    with tmpdir.as_cwd():
-        old_dir = '/home/spack/opt/spack'
-        filename = 'link.ln'
-        old_src = os.path.join(old_dir, filename)
-        os.symlink(old_src, filename)
-        filenames = [filename]
-        new_dir = '/opt/rh/devtoolset/'
-        relocate_links(filenames, old_dir, new_dir)
-        assert os.path.realpath(filename) == os.path.join(new_dir, filename)
+def test_relocate_links(tmp_path: pathlib.Path):
+    (tmp_path / "new_prefix_a").mkdir()
+
+    own_prefix_path = str(tmp_path / "prefix_a" / "file")
+    dep_prefix_path = str(tmp_path / "prefix_b" / "file")
+    new_own_prefix_path = str(tmp_path / "new_prefix_a" / "file")
+    new_dep_prefix_path = str(tmp_path / "new_prefix_b" / "file")
+    system_path = os.path.join(os.path.sep, "system", "path")
+
+    fs.touchp(own_prefix_path)
+    fs.touchp(new_own_prefix_path)
+    fs.touchp(dep_prefix_path)
+    fs.touchp(new_dep_prefix_path)
+
+    # Old prefixes to new prefixes
+    prefix_to_prefix = OrderedDict(
+        [
+            # map <tmp_path>/prefix_a -> <tmp_path>/new_prefix_a
+            (str(tmp_path / "prefix_a"), str(tmp_path / "new_prefix_a")),
+            # map <tmp_path>/prefix_b -> <tmp_path>/new_prefix_b
+            (str(tmp_path / "prefix_b"), str(tmp_path / "new_prefix_b")),
+            # map <tmp_path> -> /fallback/path -- this is just to see we respect order.
+            (str(tmp_path), os.path.join(os.path.sep, "fallback", "path")),
+        ]
+    )
+
+    with fs.working_dir(str(tmp_path / "new_prefix_a")):
+        # To be relocated
+        os.symlink(own_prefix_path, "to_self")
+        os.symlink(dep_prefix_path, "to_dependency")
+
+        # To be ignored
+        os.symlink(system_path, "to_system")
+        os.symlink("relative", "to_self_but_relative")
+
+        relocate_links(["to_self", "to_dependency", "to_system"], prefix_to_prefix)
+
+        # These two are relocated
+        assert readlink("to_self") == str(tmp_path / "new_prefix_a" / "file")
+        assert readlink("to_dependency") == str(tmp_path / "new_prefix_b" / "file")
+
+        # These two are not.
+        assert readlink("to_system") == system_path
+        assert readlink("to_self_but_relative") == "relative"
 
 
-def test_needs_relocation():
+def test_replace_paths(tmp_path: pathlib.Path):
+    with fs.working_dir(str(tmp_path)):
+        suffix = "dylib" if platform.system().lower() == "darwin" else "so"
+        hash_a = "53moz6jwnw3xpiztxwhc4us26klribws"
+        hash_b = "tk62dzu62kd4oh3h3heelyw23hw2sfee"
+        hash_c = "hdkhduizmaddpog6ewdradpobnbjwsjl"
+        hash_d = "hukkosc7ahff7o65h6cdhvcoxm57d4bw"
+        hash_loco = "zy4oigsc4eovn5yhr2lk4aukwzoespob"
 
-    assert needs_binary_relocation('application', 'x-sharedlib')
-    assert needs_binary_relocation('application', 'x-executable')
-    assert not needs_binary_relocation('application', 'x-octet-stream')
-    assert not needs_binary_relocation('text', 'x-')
+        prefix2hash = {}
 
-    assert needs_text_relocation('text', 'x-')
-    assert not needs_text_relocation('symbolic link to', 'x-')
+        old_spack_dir = os.path.join(f"{tmp_path}", "Users", "developer", "spack")
+        fs.mkdirp(old_spack_dir)
 
-    assert needs_binary_relocation('application', 'x-mach-binary')
+        oldprefix_a = os.path.join(f"{old_spack_dir}", f"pkgA-{hash_a}")
+        oldlibdir_a = os.path.join(f"{oldprefix_a}", "lib")
+        fs.mkdirp(oldlibdir_a)
+        prefix2hash[str(oldprefix_a)] = hash_a
+
+        oldprefix_b = os.path.join(f"{old_spack_dir}", f"pkgB-{hash_b}")
+        oldlibdir_b = os.path.join(f"{oldprefix_b}", "lib")
+        fs.mkdirp(oldlibdir_b)
+        prefix2hash[str(oldprefix_b)] = hash_b
+
+        oldprefix_c = os.path.join(f"{old_spack_dir}", f"pkgC-{hash_c}")
+        oldlibdir_c = os.path.join(f"{oldprefix_c}", "lib")
+        oldlibdir_cc = os.path.join(f"{oldlibdir_c}", "C")
+        fs.mkdirp(oldlibdir_c)
+        prefix2hash[str(oldprefix_c)] = hash_c
+
+        oldprefix_d = os.path.join(f"{old_spack_dir}", f"pkgD-{hash_d}")
+        oldlibdir_d = os.path.join(f"{oldprefix_d}", "lib")
+        fs.mkdirp(oldlibdir_d)
+        prefix2hash[str(oldprefix_d)] = hash_d
+
+        oldprefix_local = os.path.join(f"{tmp_path}", "usr", "local")
+        oldlibdir_local = os.path.join(f"{oldprefix_local}", "lib")
+        fs.mkdirp(oldlibdir_local)
+        prefix2hash[str(oldprefix_local)] = hash_loco
+        libfile_a = f"libA.{suffix}"
+        libfile_b = f"libB.{suffix}"
+        libfile_c = f"libC.{suffix}"
+        libfile_d = f"libD.{suffix}"
+        libfile_loco = f"libloco.{suffix}"
+        old_libnames = [
+            os.path.join(oldlibdir_a, libfile_a),
+            os.path.join(oldlibdir_b, libfile_b),
+            os.path.join(oldlibdir_c, libfile_c),
+            os.path.join(oldlibdir_d, libfile_d),
+            os.path.join(oldlibdir_local, libfile_loco),
+        ]
+
+        for old_libname in old_libnames:
+            with open(old_libname, "a", encoding="utf-8"):
+                os.utime(old_libname, None)
+
+        hash2prefix = dict()
+
+        new_spack_dir = os.path.join(f"{tmp_path}", "Users", "Shared", "spack")
+        fs.mkdirp(new_spack_dir)
+
+        prefix_a = os.path.join(new_spack_dir, f"pkgA-{hash_a}")
+        libdir_a = os.path.join(prefix_a, "lib")
+        fs.mkdirp(libdir_a)
+        hash2prefix[hash_a] = str(prefix_a)
+
+        prefix_b = os.path.join(new_spack_dir, f"pkgB-{hash_b}")
+        libdir_b = os.path.join(prefix_b, "lib")
+        fs.mkdirp(libdir_b)
+        hash2prefix[hash_b] = str(prefix_b)
+
+        prefix_c = os.path.join(new_spack_dir, f"pkgC-{hash_c}")
+        libdir_c = os.path.join(prefix_c, "lib")
+        libdir_cc = os.path.join(libdir_c, "C")
+        fs.mkdirp(libdir_cc)
+        hash2prefix[hash_c] = str(prefix_c)
+
+        prefix_d = os.path.join(new_spack_dir, f"pkgD-{hash_d}")
+        libdir_d = os.path.join(prefix_d, "lib")
+        fs.mkdirp(libdir_d)
+        hash2prefix[hash_d] = str(prefix_d)
+
+        prefix_local = os.path.join(f"{tmp_path}", "usr", "local")
+        libdir_local = os.path.join(prefix_local, "lib")
+        fs.mkdirp(libdir_local)
+        hash2prefix[hash_loco] = str(prefix_local)
+
+        new_libnames = [
+            os.path.join(libdir_a, libfile_a),
+            os.path.join(libdir_b, libfile_b),
+            os.path.join(libdir_cc, libfile_c),
+            os.path.join(libdir_d, libfile_d),
+            os.path.join(libdir_local, libfile_loco),
+        ]
+
+        for new_libname in new_libnames:
+            with open(new_libname, "a", encoding="utf-8"):
+                os.utime(new_libname, None)
+
+        prefix2prefix = dict()
+        for prefix, hash in prefix2hash.items():
+            prefix2prefix[prefix] = hash2prefix[hash]
+
+        out_dict = _macho_find_paths(
+            [oldlibdir_a, oldlibdir_b, oldlibdir_c, oldlibdir_cc, oldlibdir_local],
+            [
+                os.path.join(oldlibdir_a, libfile_a),
+                os.path.join(oldlibdir_b, libfile_b),
+                os.path.join(oldlibdir_local, libfile_loco),
+            ],
+            os.path.join(oldlibdir_cc, libfile_c),
+            prefix2prefix,
+        )
+        assert out_dict == {
+            oldlibdir_a: libdir_a,
+            oldlibdir_b: libdir_b,
+            oldlibdir_c: libdir_c,
+            oldlibdir_cc: libdir_cc,
+            libdir_local: libdir_local,
+            os.path.join(oldlibdir_a, libfile_a): os.path.join(libdir_a, libfile_a),
+            os.path.join(oldlibdir_b, libfile_b): os.path.join(libdir_b, libfile_b),
+            os.path.join(oldlibdir_local, libfile_loco): os.path.join(libdir_local, libfile_loco),
+            os.path.join(oldlibdir_cc, libfile_c): os.path.join(libdir_cc, libfile_c),
+        }
+
+        out_dict = _macho_find_paths(
+            [oldlibdir_a, oldlibdir_b, oldlibdir_c, oldlibdir_cc, oldlibdir_local],
+            [
+                os.path.join(oldlibdir_a, libfile_a),
+                os.path.join(oldlibdir_b, libfile_b),
+                os.path.join(oldlibdir_cc, libfile_c),
+                os.path.join(oldlibdir_local, libfile_loco),
+            ],
+            None,
+            prefix2prefix,
+        )
+        assert out_dict == {
+            oldlibdir_a: libdir_a,
+            oldlibdir_b: libdir_b,
+            oldlibdir_c: libdir_c,
+            oldlibdir_cc: libdir_cc,
+            libdir_local: libdir_local,
+            os.path.join(oldlibdir_a, libfile_a): os.path.join(libdir_a, libfile_a),
+            os.path.join(oldlibdir_b, libfile_b): os.path.join(libdir_b, libfile_b),
+            os.path.join(oldlibdir_local, libfile_loco): os.path.join(libdir_local, libfile_loco),
+            os.path.join(oldlibdir_cc, libfile_c): os.path.join(libdir_cc, libfile_c),
+        }
+
+        out_dict = _macho_find_paths(
+            [oldlibdir_a, oldlibdir_b, oldlibdir_c, oldlibdir_cc, oldlibdir_local],
+            [
+                f"@rpath/{libfile_a}",
+                f"@rpath/{libfile_b}",
+                f"@rpath/{libfile_c}",
+                f"@rpath/{libfile_loco}",
+            ],
+            None,
+            prefix2prefix,
+        )
+
+        assert out_dict == {
+            f"@rpath/{libfile_a}": f"@rpath/{libfile_a}",
+            f"@rpath/{libfile_b}": f"@rpath/{libfile_b}",
+            f"@rpath/{libfile_c}": f"@rpath/{libfile_c}",
+            f"@rpath/{libfile_loco}": f"@rpath/{libfile_loco}",
+            oldlibdir_a: libdir_a,
+            oldlibdir_b: libdir_b,
+            oldlibdir_c: libdir_c,
+            oldlibdir_cc: libdir_cc,
+            libdir_local: libdir_local,
+        }
+
+        out_dict = _macho_find_paths(
+            [oldlibdir_a, oldlibdir_b, oldlibdir_d, oldlibdir_local],
+            [f"@rpath/{libfile_a}", f"@rpath/{libfile_b}", f"@rpath/{libfile_loco}"],
+            None,
+            prefix2prefix,
+        )
+        assert out_dict == {
+            f"@rpath/{libfile_a}": f"@rpath/{libfile_a}",
+            f"@rpath/{libfile_b}": f"@rpath/{libfile_b}",
+            f"@rpath/{libfile_loco}": f"@rpath/{libfile_loco}",
+            oldlibdir_a: libdir_a,
+            oldlibdir_b: libdir_b,
+            oldlibdir_d: libdir_d,
+            libdir_local: libdir_local,
+        }
 
 
-def test_macho_paths():
+@pytest.fixture()
+def mock_download(monkeypatch):
+    """Mock a failing download strategy."""
 
-    out = macho_make_paths_relative('/Users/Shares/spack/pkgC/lib/libC.dylib',
-                                    '/Users/Shared/spack',
-                                    ('/Users/Shared/spack/pkgA/lib',
-                                     '/Users/Shared/spack/pkgB/lib',
-                                     '/usr/local/lib'),
-                                    ('/Users/Shared/spack/pkgA/libA.dylib',
-                                     '/Users/Shared/spack/pkgB/libB.dylib',
-                                     '/usr/local/lib/libloco.dylib'),
-                                    '/Users/Shared/spack/pkgC/lib/libC.dylib')
-    assert out == (['@loader_path/../../../../Shared/spack/pkgA/lib',
-                    '@loader_path/../../../../Shared/spack/pkgB/lib',
-                    '/usr/local/lib'],
-                   ['@loader_path/../../../../Shared/spack/pkgA/libA.dylib',
-                    '@loader_path/../../../../Shared/spack/pkgB/libB.dylib',
-                    '/usr/local/lib/libloco.dylib'],
-                   '@rpath/libC.dylib')
+    class FailedDownloadStrategy(spack.fetch_strategy.FetchStrategy):
+        def mirror_id(self):
+            return None
 
-    out = macho_make_paths_relative('/Users/Shared/spack/pkgC/bin/exeC',
-                                    '/Users/Shared/spack',
-                                    ('/Users/Shared/spack/pkgA/lib',
-                                     '/Users/Shared/spack/pkgB/lib',
-                                     '/usr/local/lib'),
-                                    ('/Users/Shared/spack/pkgA/libA.dylib',
-                                     '/Users/Shared/spack/pkgB/libB.dylib',
-                                     '/usr/local/lib/libloco.dylib'), None)
+        def fetch(self):
+            raise spack.fetch_strategy.FailedDownloadError(
+                urllib.error.URLError("This FetchStrategy always fails")
+            )
 
-    assert out == (['@loader_path/../../pkgA/lib',
-                    '@loader_path/../../pkgB/lib',
-                    '/usr/local/lib'],
-                   ['@loader_path/../../pkgA/libA.dylib',
-                    '@loader_path/../../pkgB/libB.dylib',
-                    '/usr/local/lib/libloco.dylib'], None)
+    @property
+    def fake_fn(self):
+        return FailedDownloadStrategy()
 
-    out = macho_replace_paths('/Users/Shared/spack',
-                              '/Applications/spack',
-                              ('/Users/Shared/spack/pkgA/lib',
-                               '/Users/Shared/spack/pkgB/lib',
-                               '/usr/local/lib'),
-                              ('/Users/Shared/spack/pkgA/libA.dylib',
-                               '/Users/Shared/spack/pkgB/libB.dylib',
-                               '/usr/local/lib/libloco.dylib'),
-                              '/Users/Shared/spack/pkgC/lib/libC.dylib')
-    assert out == (['/Applications/spack/pkgA/lib',
-                    '/Applications/spack/pkgB/lib',
-                    '/usr/local/lib'],
-                   ['/Applications/spack/pkgA/libA.dylib',
-                    '/Applications/spack/pkgB/libB.dylib',
-                    '/usr/local/lib/libloco.dylib'],
-                   '/Applications/spack/pkgC/lib/libC.dylib')
-
-    out = macho_replace_paths('/Users/Shared/spack',
-                              '/Applications/spack',
-                              ('/Users/Shared/spack/pkgA/lib',
-                               '/Users/Shared/spack/pkgB/lib',
-                               '/usr/local/lib'),
-                              ('/Users/Shared/spack/pkgA/libA.dylib',
-                               '/Users/Shared/spack/pkgB/libB.dylib',
-                               '/usr/local/lib/libloco.dylib'),
-                              None)
-    assert out == (['/Applications/spack/pkgA/lib',
-                    '/Applications/spack/pkgB/lib',
-                    '/usr/local/lib'],
-                   ['/Applications/spack/pkgA/libA.dylib',
-                    '/Applications/spack/pkgB/libB.dylib',
-                    '/usr/local/lib/libloco.dylib'],
-                   None)
+    monkeypatch.setattr(spack.package_base.PackageBase, "fetcher", fake_fn)
 
 
-def test_elf_paths():
-    out = get_relative_rpaths(
-        '/usr/bin/test', '/usr',
-        ('/usr/lib', '/usr/lib64', '/opt/local/lib'))
-    assert out == ['$ORIGIN/../lib', '$ORIGIN/../lib64', '/opt/local/lib']
+@pytest.mark.parametrize(
+    "manual,instr", [(False, False), (False, True), (True, False), (True, True)]
+)
+@pytest.mark.disable_clean_stage_check
+def test_manual_download(mock_download, config, mock_packages, monkeypatch, manual, instr):
+    """
+    Ensure expected fetcher fail message based on manual download and instr.
+    """
 
-    out = substitute_rpath(
-        ('/usr/lib', '/usr/lib64', '/opt/local/lib'), '/usr', '/opt')
-    assert out == ['/opt/lib', '/opt/lib64', '/opt/local/lib']
+    @property
+    def _instr(pkg):
+        return f"Download instructions for {pkg.spec.name}"
+
+    spec = spack.concretize.concretize_one("pkg-a")
+    spec.package.manual_download = manual
+    if instr:
+        monkeypatch.setattr(spack.package_base.PackageBase, "download_instr", _instr)
+
+    expected = spec.package.download_instr if manual else "All fetchers failed"
+    with pytest.raises(spack.error.FetchError, match=expected):
+        spec.package.do_fetch()
 
 
-@pytest.mark.skipif(sys.platform != 'darwin',
-                    reason="only works with Mach-o objects")
-def test_relocate_macho(tmpdir):
-    with tmpdir.as_cwd():
+@pytest.fixture()
+def fetching_not_allowed(monkeypatch):
+    class FetchingNotAllowed(spack.fetch_strategy.FetchStrategy):
+        def mirror_id(self):
+            return None
 
-        get_patchelf()  # this does nothing on Darwin
+        def fetch(self):
+            raise Exception("Sources are fetched but shouldn't have been")
 
-        rpaths, deps, idpath = macho_get_paths('/bin/bash')
-        nrpaths, ndeps, nid = macho_make_paths_relative('/bin/bash', '/usr',
-                                                        rpaths, deps, idpath)
-        shutil.copyfile('/bin/bash', 'bash')
-        modify_macho_object('bash',
-                            rpaths, deps, idpath,
-                            nrpaths, ndeps, nid)
+    monkeypatch.setattr(spack.package_base.PackageBase, "fetcher", FetchingNotAllowed())
 
-        rpaths, deps, idpath = macho_get_paths('/bin/bash')
-        nrpaths, ndeps, nid = macho_replace_paths('/usr', '/opt',
-                                                  rpaths, deps, idpath)
-        shutil.copyfile('/bin/bash', 'bash')
-        modify_macho_object('bash',
-                            rpaths, deps, idpath,
-                            nrpaths, ndeps, nid)
 
-        path = '/usr/lib/libncurses.5.4.dylib'
-        rpaths, deps, idpath = macho_get_paths(path)
-        nrpaths, ndeps, nid = macho_make_paths_relative(path, '/usr',
-                                                        rpaths, deps, idpath)
-        shutil.copyfile(
-            '/usr/lib/libncurses.5.4.dylib', 'libncurses.5.4.dylib')
-        modify_macho_object('libncurses.5.4.dylib',
-                            rpaths, deps, idpath,
-                            nrpaths, ndeps, nid)
+def test_fetch_without_code_is_noop(config, mock_packages, fetching_not_allowed):
+    """do_fetch for packages without code should be a no-op"""
+    pkg = spack.concretize.concretize_one("pkg-a").package
+    pkg.has_code = False
+    pkg.do_fetch()
 
-        rpaths, deps, idpath = macho_get_paths(path)
-        nrpaths, ndeps, nid = macho_replace_paths('/usr', '/opt',
-                                                  rpaths, deps, idpath)
-        shutil.copyfile(
-            '/usr/lib/libncurses.5.4.dylib', 'libncurses.5.4.dylib')
-        modify_macho_object(
-            'libncurses.5.4.dylib',
-            rpaths, deps, idpath,
-            nrpaths, ndeps, nid)
+
+def test_fetch_external_package_is_noop(config, mock_packages, fetching_not_allowed):
+    """do_fetch for packages without code should be a no-op"""
+    spec = spack.concretize.concretize_one("pkg-a")
+    spec.external_path = "/some/where"
+    assert spec.external
+    spec.package.do_fetch()
+
+
+@pytest.mark.parametrize(
+    "relocation_dict",
+    [
+        {"/foo/bar/baz": "/a/b/c", "/foo/bar": "/a/b"},
+        # Ensure correctness does not depend on the ordering of the dict
+        {"/foo/bar": "/a/b", "/foo/bar/baz": "/a/b/c"},
+    ],
+)
+def test_macho_relocation_with_changing_projection(relocation_dict):
+    """Tests that prefix relocation is computed correctly when the prefixes to be relocated
+    contain a directory and its subdirectories.
+
+    This happens when relocating to a new place AND changing the store projection. In that case we
+    might have a relocation dict like:
+
+    /foo/bar/baz/ -> /a/b/c
+    /foo/bar -> /a/b
+
+    What we need to check is that we don't end up in situations where we relocate to a mixture of
+    the two schemes, like /a/b/baz.
+    """
+    original_rpath = "/foo/bar/baz/abcdef"
+    result = _macho_find_paths(
+        [original_rpath], deps=[], idpath=None, prefix_to_prefix=relocation_dict
+    )
+    assert result[original_rpath] == "/a/b/c/abcdef"

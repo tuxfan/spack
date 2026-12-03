@@ -1,136 +1,48 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
+import pathlib
 
-import os.path
-import collections
-import contextlib
-import inspect
-
-import ruamel.yaml as yaml
 import pytest
-from six import StringIO
 
-import spack.paths
-import spack.spec
+import spack.concretize
 import spack.modules.common
-import spack.util.path
+import spack.spec
 
 
 @pytest.fixture()
-def file_registry():
-    """Fake filesystem for modulefiles test"""
-    return collections.defaultdict(StringIO)
+def modulefile_content(request):
+    """Returns a function that generates the content of a module file as a list of lines."""
+    writer_cls = getattr(request.module, "writer_cls")
 
-
-@pytest.fixture()
-def filename_dict(file_registry, monkeypatch):
-    """Returns a fake open that writes on a StringIO instance instead
-    of disk.
-    """
-    @contextlib.contextmanager
-    def _mock(filename, mode):
-        if not mode == 'w':
-            raise RuntimeError('opening mode must be "w" [stringio_open]')
-
-        file_registry[filename] = StringIO()
-        try:
-            yield file_registry[filename]
-        finally:
-            handle = file_registry[filename]
-            file_registry[filename] = handle.getvalue()
-            handle.close()
-    # Patch 'open' in the appropriate module
-    monkeypatch.setattr(spack.modules.common, 'open', _mock, raising=False)
-    return file_registry
-
-
-@pytest.fixture()
-def modulefile_content(filename_dict, request):
-    """Returns a function that generates the content of a module file
-    as a list of lines.
-    """
-
-    writer_cls = getattr(request.module, 'writer_cls')
-
-    def _impl(spec_str):
-        # Write the module file
-        spec = spack.spec.Spec(spec_str)
-        spec.concretize()
-        generator = writer_cls(spec)
-        generator.write()
-
-        # Get its filename
-        filename = generator.layout.filename
-        # Retrieve the content
-        content = filename_dict[filename].split('\n')
-        generator.remove()
+    def _impl(spec_like, module_set_name="default", explicit=True):
+        if isinstance(spec_like, str):
+            spec_like = spack.spec.Spec(spec_like)
+        spec = spack.concretize.concretize_one(spec_like)
+        generator = writer_cls.from_spec(spec, module_set_name, explicit)
+        generator.write(overwrite=True)
+        written_module = pathlib.Path(generator.layout.filename)
+        content = written_module.read_text(encoding="utf-8").splitlines()
+        generator.remove_installation()
         return content
 
     return _impl
 
 
 @pytest.fixture()
-def patch_configuration(monkeypatch, request):
-    """Reads a configuration file from the mock ones prepared for tests
-    and monkeypatches the right classes to hook it in.
-    """
-    # Class of the module file writer
-    writer_cls = getattr(request.module, 'writer_cls')
-    # Module where the module file writer is defined
-    writer_mod = inspect.getmodule(writer_cls)
-    # Key for specific settings relative to this module type
-    writer_key = str(writer_mod.__name__).split('.')[-1]
-    # Root folder for configuration
-    root_for_conf = os.path.join(
-        spack.paths.test_path, 'data', 'modules', writer_key
-    )
+def factory(request, mock_modules_root):
+    """Given a spec string, returns an instance of the writer and the corresponding spec."""
+    writer_cls = getattr(request.module, "writer_cls")
 
-    def _impl(filename):
-
-        file = os.path.join(root_for_conf, filename + '.yaml')
-        with open(file) as f:
-            configuration = yaml.load(f)
-
-        monkeypatch.setattr(
-            spack.modules.common,
-            'configuration',
-            configuration
-        )
-        monkeypatch.setattr(
-            writer_mod,
-            'configuration',
-            configuration[writer_key]
-        )
-        monkeypatch.setattr(
-            writer_mod,
-            'configuration_registry',
-            {}
-        )
-    return _impl
-
-
-@pytest.fixture()
-def update_template_dirs(config, monkeypatch):
-    """Mocks the template directories for tests"""
-    dirs = spack.config.get_config('config')['template_dirs']
-    dirs = [spack.util.path.canonicalize_path(x) for x in dirs]
-    monkeypatch.setattr(spack, 'template_dirs', dirs)
-
-
-@pytest.fixture()
-def factory(request):
-    """Function that, given a spec string, returns an instance of the writer
-    and the corresponding spec.
-    """
-
-    # Class of the module file writer
-    writer_cls = getattr(request.module, 'writer_cls')
-
-    def _mock(spec_string):
-        spec = spack.spec.Spec(spec_string)
-        spec.concretize()
-        return writer_cls(spec), spec
+    def _mock(spec_string, module_set_name="default", explicit=True):
+        spec = spack.concretize.concretize_one(spec_string)
+        return writer_cls.from_spec(spec, module_set_name, explicit), spec
 
     return _mock
+
+
+@pytest.fixture()
+def mock_module_filename(monkeypatch, tmp_path: pathlib.Path):
+    filename = tmp_path / "module"
+    monkeypatch.setattr(spack.modules.common.FileLayout, "filename", str(filename))
+    yield str(filename)

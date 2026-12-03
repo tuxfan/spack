@@ -1,202 +1,431 @@
-# Copyright 2013-2020 Lawrence Livermore National Security, LLC and other
-# Spack Project Developers. See the top-level COPYRIGHT file for details.
+# Copyright Spack Project Developers. See COPYRIGHT file for details.
 #
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
-from __future__ import print_function
-
-import codecs
+import concurrent.futures
+import email.message
 import errno
-import re
+import functools
+import io
+import json
 import os
-import os.path
+import random
+import re
 import shutil
+import socket
 import ssl
+import stat
 import sys
+import time
 import traceback
+import urllib.parse
+import warnings
+from html.parser import HTMLParser
+from http.client import IncompleteRead
+from pathlib import Path, PurePosixPath
+from typing import IO, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar, Union
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPDefaultErrorHandler, HTTPSHandler, Request, build_opener
 
-from six.moves.urllib.request import urlopen, Request
-from six.moves.urllib.error import URLError
-import multiprocessing.pool
+from spack.vendor.typing_extensions import ParamSpec
 
-try:
-    # Python 2 had these in the HTMLParser package.
-    from HTMLParser import HTMLParser, HTMLParseError
-except ImportError:
-    # In Python 3, things moved to html.parser
-    from html.parser import HTMLParser
-
-    # Also, HTMLParseError is deprecated and never raised.
-    class HTMLParseError(Exception):
-        pass
-
-from llnl.util.filesystem import mkdirp
-import llnl.util.tty as tty
-
-import spack.cmd
+import spack
 import spack.config
 import spack.error
-import spack.url
-import spack.util.crypto
-import spack.util.s3 as s3_util
+import spack.util.executable
+import spack.util.url
 import spack.util.url as url_util
+from spack.util import lang, tty
+from spack.util import s3 as s3_util
+from spack.util.filesystem import mkdirp, working_dir
 
-from spack.util.compression import ALLOWED_ARCHIVE_TYPES
-
-
-# Timeout in seconds for web requests
-_timeout = 10
-
-
-class LinkParser(HTMLParser):
-    """This parser just takes an HTML page and strips out the hrefs on the
-       links.  Good enough for a really simple spider. """
-
-    def __init__(self):
-        HTMLParser.__init__(self)
-        self.links = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == 'a':
-            for attr, val in attrs:
-                if attr == 'href':
-                    self.links.append(val)
+from .executable import CommandNotFoundError, Executable
+from .gcs import GCSBlob, GCSBucket, GCSHandler
 
 
-class NonDaemonProcess(multiprocessing.Process):
-    """Process that allows sub-processes, so pools can have sub-pools."""
-    @property
-    def daemon(self):
-        return False
+class Retry:
+    """Wrapper class around retry logic"""
 
-    @daemon.setter
-    def daemon(self, value):
-        pass
+    def __init__(
+        self,
+        total: int = 5,
+        backoff_factor: float = 1.0,
+        backoff_jitter: float = 0.0,
+        backoff_max: float = 120.0,
+    ):
+        self.total = total
+        self.count = 0
+        self.backoff_factor = backoff_factor
+        self.backoff_jitter = backoff_jitter
+        self.backoff_max = backoff_max
+
+        if self.backoff_max <= 0:
+            raise ValueError("Maximum backoff must be a positive value")
+        if self.total < 1:
+            raise ValueError("Retry total must be at least 1")
+
+    def is_last_attempt(self):
+        """Return if this the retry counter is on last attempt"""
+        return self.count >= self.total - 1
+
+    def is_exhausted(self):
+        """Return if this the retry counter is exhausted"""
+        return self.count >= self.total
+
+    def backoff(self) -> float:
+        """Return the backoff duration in seconds for the current attempt"""
+        value: float = self.backoff_factor * (2 ** (self.count - 1))
+        if self.backoff_jitter != 0.0:
+            value += random.random() * self.backoff_jitter
+        return float(max(0, min(self.backoff_max, value)))
+
+    def sleep(self) -> None:
+        """Sleep for the backoff duration of the current attempt"""
+        time.sleep(self.backoff())
+
+    def __iter__(self):
+        """Convenient iterator function that handles doing backoff automatically"""
+        self.count = 0
+        while True:
+            yield self.count
+            self.count += 1
+            if self.is_exhausted():
+                break
+            self.sleep()
 
 
-if sys.version_info[0] < 3:
-    class NonDaemonPool(multiprocessing.pool.Pool):
-        """Pool that uses non-daemon processes"""
-        Process = NonDaemonProcess
-else:
+def is_transient_error(e: Exception) -> bool:
+    """Return True for HTTP/network errors that are worth retrying."""
 
-    class NonDaemonContext(type(multiprocessing.get_context())):
-        Process = NonDaemonProcess
+    if isinstance(e, HTTPError) and (500 <= e.code < 600 or e.code == 429):
+        return True
+    if isinstance(e, URLError) and isinstance(e.reason, socket.timeout):
+        return True
+    if isinstance(e, (socket.timeout, IncompleteRead)):
+        return True
+    # exceptions not inherited from the above used in urllib3 and botocore.
+    if type(e).__name__ in (
+        "ConnectionClosedError",
+        "IncompleteReadError",
+        "ProtocolError",
+        "ReadTimeoutError",
+        "ResponseStreamingError",
+    ):
+        return True
+    return False
 
-    class NonDaemonPool(multiprocessing.pool.Pool):
-        """Pool that uses non-daemon processes"""
 
-        def __init__(self, *args, **kwargs):
-            kwargs['context'] = NonDaemonContext()
-            super(NonDaemonPool, self).__init__(*args, **kwargs)
+def is_precondition_error(e: Exception) -> bool:
+    """Return True if HTTP/Boto3 error is related to a precondition error.
 
-
-def uses_ssl(parsed_url):
-    if parsed_url.scheme == 'https':
+    Examples of precontition errors:
+        HTTP status code 412
+        Boto error 'PreconditionFailed'
+    """
+    if isinstance(e, HTTPError) and 412 == e.code:
         return True
 
-    if parsed_url.scheme == 's3':
-        endpoint_url = os.environ.get('S3_ENDPOINT_URL')
-        if not endpoint_url:
-            return True
-
-        if url_util.parse(endpoint_url, scheme='https').scheme == 'https':
-            return True
+    # Handle boto errors types by string name to avoid import
+    if "PreconditionFailed" in str(e):
+        return True
 
     return False
 
 
-__UNABLE_TO_VERIFY_SSL = (
-    lambda pyver: (
-        (pyver < (2, 7, 9)) or
-        ((3,) < pyver < (3, 4, 3))
-    ))(sys.version_info)
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def retry_on_transient_error(
+    f: Callable[_P, _R], retry: Optional[Retry] = None
+) -> Callable[_P, _R]:
+    """Retry a function on transient HTTP/network errors with exponential backoff."""
+
+    @functools.wraps(f)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        _retry = retry or Retry()
+        for _ in _retry:
+            try:
+                return f(*args, **kwargs)
+            except Exception as e:
+                if not _retry.is_last_attempt() and is_transient_error(e):
+                    continue
+                raise
+        raise AssertionError("unreachable")
+
+    return wrapper
+
+
+class DetailedHTTPError(HTTPError):
+    def __init__(
+        self, req: Request, code: int, msg: str, hdrs: email.message.Message, fp: Optional[IO]
+    ) -> None:
+        self.req = req
+        super().__init__(req.get_full_url(), code, msg, hdrs, fp)
+
+    def __str__(self):
+        # Note: HTTPError, is actually a kind of non-seekable response object, so
+        # best not to read the response body here (even if it may include a human-readable
+        # error message).
+        # Note: use self.filename, not self.url, because the latter requires fp to be an
+        # IO object, which is not the case after unpickling.
+        return f"{self.req.get_method()} {self.filename} returned {self.code}: {self.msg}"
+
+    def __reduce__(self):
+        # fp is an IO object and not picklable, the rest should be.
+        return DetailedHTTPError, (self.req, self.code, self.msg, self.hdrs, None)
+
+
+class DetailedURLError(URLError):
+    def __init__(self, req: Request, reason):
+        super().__init__(reason)
+        self.req = req
+
+    def __str__(self):
+        return f"{self.req.get_method()} {self.req.get_full_url()} errored with: {self.reason}"
+
+    def __reduce__(self):
+        return DetailedURLError, (self.req, self.reason)
+
+
+class SpackHTTPDefaultErrorHandler(HTTPDefaultErrorHandler):
+    def http_error_default(self, req, fp, code, msg, hdrs):
+        raise DetailedHTTPError(req, code, msg, hdrs, fp)
+
+
+class SpackHTTPSHandler(HTTPSHandler):
+    """A custom HTTPS handler that shows more detailed error messages on connection failure."""
+
+    def https_open(self, req):
+        try:
+            return super().https_open(req)
+        except HTTPError:
+            raise
+        except URLError as e:
+            raise DetailedURLError(req, e.reason) from e
+
+
+def custom_ssl_certs() -> Optional[Tuple[bool, str]]:
+    """Returns a tuple (is_file, path) if custom SSL certifates are configured and valid."""
+    ssl_certs = spack.config.CONFIG.get("config:ssl_certs")
+    if not ssl_certs:
+        return None
+    path = spack.config.substitute_path_variables(ssl_certs)
+    if not os.path.isabs(path):
+        tty.debug(f"certs: relative path not allowed: {path}")
+        return None
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        tty.debug(f"certs: error checking path {path}: {e}")
+        return None
+
+    file_type = stat.S_IFMT(st.st_mode)
+
+    if file_type != stat.S_IFREG and file_type != stat.S_IFDIR:
+        tty.debug(f"certs: not a file or directory: {path}")
+        return None
+
+    return (file_type == stat.S_IFREG, path)
+
+
+def ssl_create_default_context():
+    """Create the default SSL context for urllib with custom certificates if configured."""
+    certs = custom_ssl_certs()
+    if certs is None:
+        return ssl.create_default_context()
+    is_file, path = certs
+    if is_file:
+        tty.debug(f"urllib: certs: using cafile {path}")
+        return ssl.create_default_context(cafile=path)
+    else:
+        tty.debug(f"urllib: certs: using capath {path}")
+        return ssl.create_default_context(capath=path)
+
+
+def set_curl_env_for_ssl_certs(curl: Executable) -> None:
+    """configure curl to use custom certs in a file at runtime. See:
+    https://curl.se/docs/sslcerts.html item 4"""
+    certs = custom_ssl_certs()
+    if certs is None:
+        return
+    is_file, path = certs
+    if not is_file:
+        tty.debug(f"curl: {path} is not a file: default certs will be used.")
+        return
+    tty.debug(f"curl: using CURL_CA_BUNDLE={path}")
+    curl.add_default_env("CURL_CA_BUNDLE", path)
+
+
+def _urlopen():
+    s3 = s3_util.UrllibS3Handler()
+    gcs = GCSHandler()
+    error_handler = SpackHTTPDefaultErrorHandler()
+
+    # One opener with HTTPS ssl enabled
+    with_ssl = build_opener(
+        s3, gcs, SpackHTTPSHandler(context=ssl_create_default_context()), error_handler
+    )
+
+    # One opener with HTTPS ssl disabled
+    without_ssl = build_opener(
+        s3, gcs, SpackHTTPSHandler(context=ssl._create_unverified_context()), error_handler
+    )
+
+    # And dynamically dispatch based on the config:verify_ssl.
+    def dispatch_open(fullurl, data=None, timeout=None):
+        opener = with_ssl if spack.config.CONFIG.get("config:verify_ssl", True) else without_ssl
+        timeout = timeout or spack.config.CONFIG.get("config:connect_timeout", 10)
+        return opener.open(fullurl, data, timeout)
+
+    return dispatch_open
+
+
+#: Dispatches to the correct OpenerDirector.open, based on Spack configuration.
+urlopen = lang.Singleton(_urlopen)
+
+#: User-Agent used in Request objects
+SPACK_USER_AGENT = "Spackbot/{0}".format(spack.spack_version)
+
+
+# Also, HTMLParseError is deprecated and never raised.
+class HTMLParseError(Exception):
+    pass
+
+
+class LinkParser(HTMLParser):
+    """This parser just takes an HTML page and strips out the hrefs on the
+    links, as well as some javascript tags used on GitLab servers.
+    Good enough for a really simple spider."""
+
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.links.extend(val for key, val in attrs if key == "href")
+
+        # GitLab uses a javascript function to place dropdown links:
+        #  <div class="js-source-code-dropdown" ...
+        #   data-download-links="[{"path":"/graphviz/graphviz/-/archive/12.0.0/graphviz-12.0.0.zip",...},...]"/>  # noqa: E501
+        if tag == "div" and ("class", "js-source-code-dropdown") in attrs:
+            try:
+                links_str = next(val for key, val in attrs if key == "data-download-links")
+                links = json.loads(links_str)
+                self.links.extend(x["path"] for x in links)
+            except Exception:
+                pass
+
+
+class ExtractMetadataParser(HTMLParser):
+    """This parser takes an HTML page and selects the include-fragments,
+    used on GitHub, https://github.github.io/include-fragment-element,
+    as well as a possible base url."""
+
+    def __init__(self):
+        super().__init__()
+        self.fragments = []
+        self.base_url = None
+
+    def handle_starttag(self, tag, attrs):
+        # <include-fragment src="..." />
+        if tag == "include-fragment":
+            for attr, val in attrs:
+                if attr == "src":
+                    self.fragments.append(val)
+
+        # <base href="..." />
+        elif tag == "base":
+            for attr, val in attrs:
+                if attr == "href":
+                    self.base_url = val
 
 
 def read_from_url(url, accept_content_type=None):
-    url = url_util.parse(url)
-    context = None
+    if isinstance(url, str):
+        url = urllib.parse.urlparse(url)
 
-    verify_ssl = spack.config.get('config:verify_ssl')
-
-    # Don't even bother with a context unless the URL scheme is one that uses
-    # SSL certs.
-    if uses_ssl(url):
-        if verify_ssl:
-            if __UNABLE_TO_VERIFY_SSL:
-                # User wants SSL verification, but it cannot be provided.
-                warn_no_ssl_cert_checking()
-            else:
-                # User wants SSL verification, and it *can* be provided.
-                context = ssl.create_default_context()
-        else:
-            # User has explicitly indicated that they do not want SSL
-            # verification.
-            context = ssl._create_unverified_context()
-
-    req = Request(url_util.format(url))
-    content_type = None
-    is_web_url = url.scheme in ('http', 'https')
-    if accept_content_type and is_web_url:
-        # Make a HEAD request first to check the content type.  This lets
-        # us ignore tarballs and gigantic files.
-        # It would be nice to do this with the HTTP Accept header to avoid
-        # one round-trip.  However, most servers seem to ignore the header
-        # if you ask for a tarball with Accept: text/html.
-        req.get_method = lambda: "HEAD"
-        resp = _urlopen(req, timeout=_timeout, context=context)
-
-        content_type = get_header(resp.headers, 'Content-type')
-
-    # Do the real GET request when we know it's just HTML.
-    req.get_method = lambda: "GET"
+    # Timeout in seconds for web requests
+    request = Request(url.geturl(), headers={"User-Agent": SPACK_USER_AGENT})
 
     try:
-        response = _urlopen(req, timeout=_timeout, context=context)
-    except URLError as err:
-        raise SpackWebError('Download failed: {ERROR}'.format(
-            ERROR=str(err)))
+        response = urlopen(request)
+    except OSError as e:
+        raise SpackWebError(f"Download of {url.geturl()} failed: {e.__class__.__name__}: {e}")
 
-    if accept_content_type and not is_web_url:
-        content_type = get_header(response.headers, 'Content-type')
+    if accept_content_type:
+        try:
+            content_type = get_header(response.headers, "Content-type")
+            reject_content_type = not content_type.startswith(accept_content_type)
+        except KeyError:
+            content_type = None
+            reject_content_type = True
 
-    reject_content_type = (
-        accept_content_type and (
-            content_type is None or
-            not content_type.startswith(accept_content_type)))
+        if reject_content_type:
+            msg = "ignoring page {}".format(url.geturl())
+            if content_type:
+                msg += " with content type {}".format(content_type)
+            tty.debug(msg)
+            return None, None, None
 
-    if reject_content_type:
-        tty.debug("ignoring page {0}{1}{2}".format(
-            url_util.format(url),
-            " with content type " if content_type is not None else "",
-            content_type or ""))
-
-        return None, None, None
-
-    return response.geturl(), response.headers, response
+    return response.url, response.headers, response
 
 
-def warn_no_ssl_cert_checking():
-    tty.warn("Spack will not check SSL certificates. You need to update "
-             "your Python to enable certificate verification.")
+def _read_text(url: str) -> str:
+    request = Request(url, headers={"User-Agent": SPACK_USER_AGENT})
+    with urlopen(request) as response:
+        return io.TextIOWrapper(response, encoding="utf-8").read()
+
+
+def _read_json(url: str):
+    request = Request(url, headers={"User-Agent": SPACK_USER_AGENT})
+    with urlopen(request) as response:
+        return json.load(response)
+
+
+_read_text_with_retry = retry_on_transient_error(_read_text)
+_read_json_with_retry = retry_on_transient_error(_read_json)
+
+
+def read_text(url: str) -> str:
+    """Fetch url and return the response body decoded as UTF-8 text."""
+    try:
+        return _read_text_with_retry(url)
+    except OSError as e:
+        raise SpackWebError(f"Download of {url} failed: {e.__class__.__name__}: {e}")
+
+
+def read_json(url: str):
+    """Fetch url and return the response body parsed as JSON."""
+    try:
+        return _read_json_with_retry(url)
+    except OSError as e:
+        raise SpackWebError(f"Download of {url} failed: {e.__class__.__name__}: {e}")
 
 
 def push_to_url(
-        local_file_path, remote_path, keep_original=True, extra_args=None):
-    remote_url = url_util.parse(remote_path)
-    verify_ssl = spack.config.get('config:verify_ssl')
+    local_file_path,
+    remote_path,
+    keep_original=True,
+    content_type: Optional[str] = None,
+    if_match: Optional[str] = None,
+):
+    remote_url = urllib.parse.urlparse(remote_path)
+    if if_match and remote_url.scheme != "s3":
+        warnings.warn(
+            "Pushing to URL with `if_match` is only supported for s3:// URLS\n"
+            "Files may be overwritten unexpectedly."
+        )
 
-    if __UNABLE_TO_VERIFY_SSL and verify_ssl and uses_ssl(remote_url):
-        warn_no_ssl_cert_checking()
-
-    remote_file_path = url_util.local_file_path(remote_url)
-    if remote_file_path is not None:
+    if remote_url.scheme == "file":
+        remote_file_path = url_util.local_file_path(remote_url)
         mkdirp(os.path.dirname(remote_file_path))
         if keep_original:
             shutil.copy(local_file_path, remote_file_path)
         else:
             try:
-                os.rename(local_file_path, remote_file_path)
+                shutil.move(local_file_path, remote_file_path)
             except OSError as e:
                 if e.errno == errno.EXDEV:
                     # NOTE(opadron): The above move failed because it crosses
@@ -205,362 +434,462 @@ def push_to_url(
                     # needs to be done in separate steps.
                     shutil.copy2(local_file_path, remote_file_path)
                     os.remove(local_file_path)
+                else:
+                    raise
 
-    elif remote_url.scheme == 's3':
-        if extra_args is None:
-            extra_args = {}
+    elif remote_url.scheme == "s3":
+        extra_args = {}
+        if if_match is not None:
+            # API ref https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html
+            extra_args.update({"IfMatch": if_match})
+        if content_type is not None:
+            extra_args.update({"ContentType": content_type})
 
-        remote_path = remote_url.path
-        while remote_path.startswith('/'):
-            remote_path = remote_path[1:]
-
-        s3 = s3_util.create_s3_session(remote_url)
-        s3.upload_file(local_file_path, remote_url.netloc,
-                       remote_path, ExtraArgs=extra_args)
+        s3_util.push_object(remote_path, local_file_path, extra_args)
 
         if not keep_original:
             os.remove(local_file_path)
 
+    elif remote_url.scheme == "gs":
+        gcs = GCSBlob(remote_url)
+        gcs.upload_to_blob(local_file_path)
+        if not keep_original:
+            os.remove(local_file_path)
+
     else:
-        raise NotImplementedError(
-            'Unrecognized URL scheme: {SCHEME}'.format(
-                SCHEME=remote_url.scheme))
+        raise NotImplementedError(f"Unrecognized URL scheme: {remote_url.scheme}")
 
 
-def url_exists(url):
-    url = url_util.parse(url)
-    local_path = url_util.local_file_path(url)
-    if local_path:
-        return os.path.exists(local_path)
+def base_curl_fetch_args(url, timeout=0):
+    """Return the basic fetch arguments typically used in calls to curl.
 
-    if url.scheme == 's3':
-        s3 = s3_util.create_s3_session(url)
-        from botocore.exceptions import ClientError
-        try:
-            s3.get_object(Bucket=url.netloc, Key=url.path)
-            return True
-        except ClientError as err:
-            if err.response['Error']['Code'] == 'NoSuchKey':
-                return False
-            raise err
+    The arguments include those for ensuring behaviors such as failing on
+    errors for codes over 400, printing HTML headers, resolving 3xx redirects,
+    status or failure handling, and connection timeouts.
 
-    # otherwise, just try to "read" from the URL, and assume that *any*
-    # non-throwing response contains the resource represented by the URL
+    It also uses the following configuration option to set an additional
+    argument as needed:
+
+    * config:connect_timeout (int): connection timeout
+    * config:verify_ssl (str): Perform SSL verification
+
+    Arguments:
+        url (str): URL whose contents will be fetched
+        timeout (int): Connection timeout, which is only used if higher than
+            config:connect_timeout
+
+    Returns (list): list of argument strings
+    """
+    curl_args = [
+        "-f",  # fail on >400 errors
+        "-D",
+        "-",  # "-D -" prints out HTML headers
+        "-L",  # resolve 3xx redirects
+        url,
+    ]
+    if not spack.config.CONFIG.get("config:verify_ssl"):
+        curl_args.append("-k")
+
+    if sys.stdout.isatty() and tty.msg_enabled():
+        curl_args.append("-#")  # status bar when using a tty
+    else:
+        curl_args.append("-sS")  # show errors if fail
+
+    connect_timeout = spack.config.CONFIG.get("config:connect_timeout", 10)
+    if timeout:
+        connect_timeout = max(int(connect_timeout), int(timeout))
+    if connect_timeout > 0:
+        curl_args.extend(["--connect-timeout", str(connect_timeout)])
+
+    return curl_args
+
+
+def check_curl_code(returncode: int) -> None:
+    """Check standard return code failures for provided arguments.
+
+    Arguments:
+        returncode: curl return code
+
+    Raises FetchError if the curl returncode indicates failure
+    """
+    if returncode == 0:
+        return
+    elif returncode == 22:
+        # This is a 404. Curl will print the error.
+        raise spack.error.FetchError("URL was not found!")
+    elif returncode == 60:
+        # This is a certificate error.  Suggest spack -k
+        raise spack.error.FetchError(
+            "Curl was unable to fetch due to invalid certificate. "
+            "This is either an attack, or your cluster's SSL "
+            "configuration is bad.  If you believe your SSL "
+            "configuration is bad, you can try running spack -k, "
+            "which will not check SSL certificates."
+            "Use this at your own risk."
+        )
+
+    raise spack.error.FetchError(f"Curl failed with error {returncode}")
+
+
+def require_curl() -> Executable:
     try:
-        read_from_url(url)
+        path = spack.util.executable.which_string("curl", required=True)
+    except CommandNotFoundError as e:
+        raise spack.error.FetchError(f"curl is required but not found: {e}") from e
+    curl = spack.util.executable.Executable(path)
+    set_curl_env_for_ssl_certs(curl)
+    return curl
+
+
+def fetch_url_text(url, curl: Optional[Executable] = None, dest_dir="."):
+    """Retrieves text-only URL content using the configured fetch method.
+    It determines the fetch method from:
+
+    * config:url_fetch_method (str): fetch method to use (e.g., 'curl')
+
+    If the method is ``curl``, it also uses the following configuration
+    options:
+
+    * config:connect_timeout (int): connection time out
+    * config:verify_ssl (str): Perform SSL verification
+
+    Arguments:
+        url (str): URL whose contents are to be fetched
+        curl (spack.util.executable.Executable or None): (optional) curl
+            executable if curl is the configured fetch method
+        dest_dir (str): (optional) destination directory for fetched text
+            file
+
+    Returns (str or None): path to the fetched file
+
+    Raises FetchError if the curl returncode indicates failure
+    """
+    if not url:
+        raise spack.error.FetchError("A URL is required to fetch its text")
+
+    tty.debug("Fetching text at {0}".format(url))
+
+    filename = os.path.basename(url)
+    path = os.path.join(dest_dir, filename)
+
+    fetch_method = spack.config.CONFIG.get("config:url_fetch_method")
+    tty.debug("Using '{0}' to fetch {1} into {2}".format(fetch_method, url, path))
+    if fetch_method and fetch_method.startswith("curl"):
+        curl_exe = curl or require_curl()
+        curl_args = fetch_method.split()[1:] + ["-O"]
+        curl_args.extend(base_curl_fetch_args(url))
+
+        # Curl automatically downloads file contents as filename
+        with working_dir(dest_dir, create=True):
+            _ = curl_exe(*curl_args, fail_on_error=False, output=os.devnull)
+            check_curl_code(curl_exe.returncode)
+
+        return path
+
+    else:
+        try:
+            output = read_text(url)
+            if output:
+                with working_dir(dest_dir, create=True):
+                    with open(filename, "w", encoding="utf-8") as f:
+                        f.write(output)
+
+                return path
+
+        except (SpackWebError, OSError, ValueError) as err:
+            raise spack.error.FetchError(f"Urllib fetch failed: {err}")
+
+    return None
+
+
+def _url_exists_urllib_impl(url):
+    with urlopen(
+        Request(url, method="HEAD", headers={"User-Agent": SPACK_USER_AGENT}),
+        timeout=spack.config.CONFIG.get("config:connect_timeout", 10),
+    ) as _:
+        pass
+
+
+_url_exists_urllib = retry_on_transient_error(_url_exists_urllib_impl)
+
+
+def url_exists(url, curl=None):
+    """Determines whether url exists.
+
+    A scheme-specific process is used for Google Storage (``gs``) and Amazon
+    Simple Storage Service (``s3``) URLs; otherwise, the configured fetch
+    method defined by ``config:url_fetch_method`` is used.
+
+    Arguments:
+        url (str): URL whose existence is being checked
+        curl (spack.util.executable.Executable or None): (optional) curl
+            executable if curl is the configured fetch method
+
+    Returns (bool): True if it exists; False otherwise.
+    """
+    tty.debug("Checking existence of {0}".format(url))
+    url_result = urllib.parse.urlparse(url)
+
+    # Use curl if configured to do so
+    fetch_method = spack.config.CONFIG.get("config:url_fetch_method", "urllib")
+    use_curl = fetch_method.startswith("curl") and url_result.scheme not in ("gs", "s3")
+    if use_curl:
+        curl_exe = curl or require_curl()
+
+        # Telling curl to fetch the first byte (-r 0-0) is supposed to be
+        # portable.
+        curl_args = fetch_method.split()[1:] + ["--stderr", "-", "-s", "-f", "-r", "0-0", url]
+        if not spack.config.CONFIG.get("config:verify_ssl"):
+            curl_args.append("-k")
+        _ = curl_exe(*curl_args, fail_on_error=False, output=os.devnull)
+        return curl_exe.returncode == 0
+
+    # Otherwise use urllib.
+    try:
+        _url_exists_urllib(url)
         return True
-    except URLError:
+    except Exception as e:
+        tty.debug(f"Failure reading {url}: {e}")
         return False
 
 
-def remove_url(url):
-    url = url_util.parse(url)
+def remove_url(url, recursive=False):
+    url = urllib.parse.urlparse(url)
 
     local_path = url_util.local_file_path(url)
     if local_path:
-        os.remove(local_path)
+        if recursive:
+            shutil.rmtree(local_path)
+        else:
+            os.remove(local_path)
         return
 
-    if url.scheme == 's3':
-        s3 = s3_util.create_s3_session(url)
-        s3.delete_object(Bucket=url.netloc, Key=url.path)
+    if url.scheme == "s3":
+        s3_util.delete_objects(url, recursive)
+        return
+
+    elif url.scheme == "gs":
+        if recursive:
+            bucket = GCSBucket(url)
+            bucket.destroy(recursive=recursive)
+        else:
+            blob = GCSBlob(url)
+            blob.delete_blob()
         return
 
     # Don't even try for other URL schemes.
 
 
-def _iter_s3_contents(contents, prefix):
-    for entry in contents:
-        key = entry['Key']
-
-        if not key.startswith('/'):
-            key = '/' + key
-
-        key = os.path.relpath(key, prefix)
-
-        if key == '.':
-            continue
-
-        yield key
+def _iter_local_prefix(path):
+    for root, _, files in os.walk(path):
+        for f in files:
+            yield os.path.relpath(os.path.join(root, f), path)
 
 
-def _list_s3_objects(client, bucket, prefix, num_entries, start_after=None):
-    list_args = dict(
-        Bucket=bucket,
-        Prefix=prefix[1:],
-        MaxKeys=num_entries)
-
-    if start_after is not None:
-        list_args['StartAfter'] = start_after
-
-    result = client.list_objects_v2(**list_args)
-
-    last_key = None
-    if result['IsTruncated']:
-        last_key = result['Contents'][-1]['Key']
-
-    iter = _iter_s3_contents(result['Contents'], prefix)
-
-    return iter, last_key
-
-
-def _iter_s3_prefix(client, url, num_entries=1024):
-    key = None
-    bucket = url.netloc
-    prefix = re.sub(r'^/*', '/', url.path)
-
-    while True:
-        contents, key = _list_s3_objects(
-            client, bucket, prefix, num_entries, start_after=key)
-
-        for x in contents:
-            yield x
-
-        if not key:
-            break
-
-
-def list_url(url):
-    url = url_util.parse(url)
-
+def list_url(url, recursive=False):
+    url = urllib.parse.urlparse(url)
     local_path = url_util.local_file_path(url)
+
     if local_path:
-        return os.listdir(local_path)
+        if recursive:
+            # convert backslash to forward slash as required for URLs
+            return [str(PurePosixPath(Path(p))) for p in _iter_local_prefix(local_path)]
+        return [
+            subpath
+            for subpath in os.listdir(local_path)
+            if os.path.isfile(os.path.join(local_path, subpath))
+        ]
 
-    if url.scheme == 's3':
-        s3 = s3_util.create_s3_session(url)
-        return list(set(
-            key.split('/', 1)[0]
-            for key in _iter_s3_prefix(s3, url)))
+    if url.scheme == "s3":
+        return s3_util.list_objects(url, recursive)
+
+    elif url.scheme == "gs":
+        gcs = GCSBucket(url)
+        return gcs.get_all_blobs(recursive=recursive)
 
 
-def _spider(url, visited, root, depth, max_depth, raise_on_error):
-    """Fetches URL and any pages it links to up to max_depth.
+def stat_url(url: str) -> Optional[Tuple[int, float]]:
+    """Get stat result for a URL.
 
-       depth should initially be zero, and max_depth is the max depth of
-       links to follow from the root.
-
-       Prints out a warning only if the root can't be fetched; it ignores
-       errors with pages that the root links to.
-
-       Returns a tuple of:
-       - pages: dict of pages visited (URL) mapped to their full text.
-       - links: set of links encountered while visiting the pages.
+    Args:
+        url: URL to get stat result for
+    Returns:
+        A tuple of (size, mtime) if the URL exists, None otherwise.
     """
-    pages = {}     # dict from page URL -> text content.
-    links = set()  # set of all links seen on visited pages.
+    parsed_url = urllib.parse.urlparse(url)
+
+    if parsed_url.scheme == "file":
+        local_file_path = url_util.local_file_path(parsed_url)
+        assert isinstance(local_file_path, str)
+        try:
+            url_stat = Path(local_file_path).stat()
+        except FileNotFoundError:
+            return None
+        return url_stat.st_size, url_stat.st_mtime
+
+    elif parsed_url.scheme == "s3":
+        return s3_util.stat_object(url)
+    else:
+        raise NotImplementedError(f"Unrecognized URL scheme: {parsed_url.scheme}")
+
+
+def spider(
+    root_urls: Union[str, Iterable[str]], depth: int = 0, *, executor: concurrent.futures.Executor
+):
+    """Get web pages from root URLs.
+
+    If depth is specified (e.g., depth=2), then this will also follow up to <depth> levels
+    of links from each root.
+
+    Args:
+        root_urls: root urls used as a starting point for spidering
+        depth: level of recursion into links
+        executor: executor the requests are submitted to
+
+    Returns:
+        A dict of pages visited (URL) mapped to their full text and the set of visited links.
+    """
+    if isinstance(root_urls, str):
+        root_urls = [root_urls]
+
+    current_depth = 0
+    pages, links, spider_args = {}, set(), []
+
+    _visited: Set[str] = set()
+    go_deeper = current_depth < depth
+    for root_str in root_urls:
+        root = urllib.parse.urlparse(root_str)
+        spider_args.append((root, go_deeper, _visited))
+
+    while current_depth <= depth:
+        tty.debug(f"SPIDER: [depth={current_depth}, max_depth={depth}, urls={len(spider_args)}]")
+        results = [executor.submit(_spider, *one_search_args) for one_search_args in spider_args]
+        spider_args = []
+        go_deeper = current_depth < depth
+        for future in results:
+            sub_pages, sub_links, sub_spider_args, sub_visited = future.result()
+            _visited.update(sub_visited)
+            sub_spider_args = [(x, go_deeper, _visited) for x in sub_spider_args]
+            pages.update(sub_pages)
+            links.update(sub_links)
+            spider_args.extend(sub_spider_args)
+
+        current_depth += 1
+
+    return pages, links
+
+
+def _spider(url: urllib.parse.ParseResult, collect_nested: bool, _visited: Set[str]):
+    """Fetches URL and any pages it links to.
+
+    Prints out a warning only if the root can't be fetched; it ignores errors with pages
+    that the root links to.
+
+    Args:
+        url: url being fetched and searched for links
+        collect_nested: whether we want to collect arguments for nested spidering on the
+            links found in this url
+        _visited: links already visited
+
+    Returns:
+        A tuple of:
+        - pages: dict of pages visited (URL) mapped to their full text.
+        - links: set of links encountered while visiting the pages.
+        - spider_args: argument for subsequent call to spider
+        - visited: updated set of visited urls
+    """
+    pages: Dict[str, str] = {}  # dict from page URL -> text content.
+    links: Set[str] = set()  # set of all links seen on visited pages.
+    subcalls: List[str] = []
 
     try:
-        response_url, _, response = read_from_url(url, 'text/html')
+        response_url, _, response = read_from_url(url, "text/html")
         if not response_url or not response:
-            return pages, links
+            return pages, links, subcalls, _visited
 
-        page = codecs.getreader('utf-8')(response).read()
+        with response:
+            page = io.TextIOWrapper(response, encoding="utf-8").read()
         pages[response_url] = page
 
-        # Parse out the links in the page
+        # Parse out the include-fragments in the page
+        # https://github.github.io/include-fragment-element
+        metadata_parser = ExtractMetadataParser()
+        metadata_parser.feed(page)
+
+        # Change of base URL due to <base href="..." /> tag
+        response_url = metadata_parser.base_url or response_url
+
+        fragments = set()
+        while metadata_parser.fragments:
+            raw_link = metadata_parser.fragments.pop()
+            abs_link = url_util.join(response_url, raw_link.strip(), resolve_href=True)
+
+            fragment_response_url = None
+            try:
+                # This seems to be text/html, though text/fragment+html is also used
+                fragment_response_url, _, fragment_response = read_from_url(abs_link, "text/html")
+            except Exception as e:
+                msg = f"Error reading fragment: {(type(e), str(e))}:{traceback.format_exc()}"
+                tty.debug(msg)
+
+            if not fragment_response_url or not fragment_response:
+                continue
+
+            with fragment_response:
+                fragment = io.TextIOWrapper(fragment_response, encoding="utf-8").read()
+            fragments.add(fragment)
+
+            pages[fragment_response_url] = fragment
+
+        # Parse out the links in the page and all fragments
         link_parser = LinkParser()
-        subcalls = []
         link_parser.feed(page)
+        for fragment in fragments:
+            link_parser.feed(fragment)
 
         while link_parser.links:
             raw_link = link_parser.links.pop()
-            abs_link = url_util.join(
-                response_url,
-                raw_link.strip(),
-                resolve_href=True)
+            abs_link = url_util.join(response_url, raw_link.strip(), resolve_href=True)
             links.add(abs_link)
 
             # Skip stuff that looks like an archive
-            if any(raw_link.endswith(suf) for suf in ALLOWED_ARCHIVE_TYPES):
-                continue
-
-            # Skip things outside the root directory
-            if not abs_link.startswith(root):
+            if any(raw_link.endswith(s) for s in spack.util.url.ALLOWED_ARCHIVE_TYPES):
                 continue
 
             # Skip already-visited links
-            if abs_link in visited:
+            if abs_link in _visited:
                 continue
 
             # If we're not at max depth, follow links.
-            if depth < max_depth:
-                subcalls.append((abs_link, visited, root,
-                                 depth + 1, max_depth, raise_on_error))
-                visited.add(abs_link)
+            if collect_nested:
+                subcalls.append(abs_link)
+                _visited.add(abs_link)
 
-        if subcalls:
-            pool = NonDaemonPool(processes=len(subcalls))
-            try:
-                results = pool.map(_spider_wrapper, subcalls)
-
-                for sub_pages, sub_links in results:
-                    pages.update(sub_pages)
-                    links.update(sub_links)
-
-            finally:
-                pool.terminate()
-                pool.join()
-
-    except URLError as e:
-        tty.debug(e)
-
-        if hasattr(e, 'reason') and isinstance(e.reason, ssl.SSLError):
-            tty.warn("Spack was unable to fetch url list due to a certificate "
-                     "verification problem. You can try running spack -k, "
-                     "which will not check SSL certificates. Use this at your "
-                     "own risk.")
-
-        if raise_on_error:
-            raise NoNetworkConnectionError(str(e), url)
+    except OSError as e:
+        tty.debug(f"[SPIDER] Unable to read: {url}")
+        tty.debug(str(e), level=2)
+        if isinstance(e, URLError) and isinstance(e.reason, ssl.SSLError):
+            tty.warn(
+                "Spack was unable to fetch url list due to a "
+                "certificate verification problem. You can try "
+                "running spack -k, which will not check SSL "
+                "certificates. Use this at your own risk."
+            )
 
     except HTMLParseError as e:
         # This error indicates that Python's HTML parser sucks.
         msg = "Got an error parsing HTML."
-
-        # Pre-2.7.3 Pythons in particular have rather prickly HTML parsing.
-        if sys.version_info[:3] < (2, 7, 3):
-            msg += " Use Python 2.7.3 or newer for better HTML parsing."
-
         tty.warn(msg, url, "HTMLParseError: " + str(e))
 
     except Exception as e:
-        # Other types of errors are completely ignored, except in debug mode.
-        tty.debug("Error in _spider: %s:%s" % (type(e), e),
-                  traceback.format_exc())
+        # Other types of errors are completely ignored,
+        # except in debug mode
+        tty.debug(f"Error in _spider: {type(e)}:{str(e)}", traceback.format_exc())
 
-    return pages, links
+    finally:
+        tty.debug(f"SPIDER: [url={url}]")
 
-
-def _spider_wrapper(args):
-    """Wrapper for using spider with multiprocessing."""
-    return _spider(*args)
-
-
-def _urlopen(req, *args, **kwargs):
-    """Wrapper for compatibility with old versions of Python."""
-    url = req
-    try:
-        url = url.get_full_url()
-    except AttributeError:
-        pass
-
-    # We don't pass 'context' parameter because it was only introduced starting
-    # with versions 2.7.9 and 3.4.3 of Python.
-    if 'context' in kwargs:
-        del kwargs['context']
-
-    opener = urlopen
-    if url_util.parse(url).scheme == 's3':
-        import spack.s3_handler
-        opener = spack.s3_handler.open
-
-    return opener(req, *args, **kwargs)
-
-
-def spider(root, depth=0):
-    """Gets web pages from a root URL.
-
-       If depth is specified (e.g., depth=2), then this will also follow
-       up to <depth> levels of links from the root.
-
-       This will spawn processes to fetch the children, for much improved
-       performance over a sequential fetch.
-
-    """
-    root = url_util.parse(root)
-    pages, links = _spider(root, set(), root, 0, depth, False)
-    return pages, links
-
-
-def find_versions_of_archive(archive_urls, list_url=None, list_depth=0):
-    """Scrape web pages for new versions of a tarball.
-
-    Arguments:
-        archive_urls (str or list or tuple): URL or sequence of URLs for
-            different versions of a package. Typically these are just the
-            tarballs from the package file itself. By default, this searches
-            the parent directories of archives.
-
-    Keyword Arguments:
-        list_url (str or None): URL for a listing of archives.
-            Spack will scrape these pages for download links that look
-            like the archive URL.
-
-        list_depth (int): Max depth to follow links on list_url pages.
-            Defaults to 0.
-    """
-    if not isinstance(archive_urls, (list, tuple)):
-        archive_urls = [archive_urls]
-
-    # Generate a list of list_urls based on archive urls and any
-    # explicitly listed list_url in the package
-    list_urls = set()
-    if list_url is not None:
-        list_urls.add(list_url)
-    for aurl in archive_urls:
-        list_urls |= spack.url.find_list_urls(aurl)
-
-    # Add '/' to the end of the URL. Some web servers require this.
-    additional_list_urls = set()
-    for lurl in list_urls:
-        if not lurl.endswith('/'):
-            additional_list_urls.add(lurl + '/')
-    list_urls |= additional_list_urls
-
-    # Grab some web pages to scrape.
-    pages = {}
-    links = set()
-    for lurl in list_urls:
-        pg, lnk = spider(lurl, depth=list_depth)
-        pages.update(pg)
-        links.update(lnk)
-
-    # Scrape them for archive URLs
-    regexes = []
-    for aurl in archive_urls:
-        # This creates a regex from the URL with a capture group for
-        # the version part of the URL.  The capture group is converted
-        # to a generic wildcard, so we can use this to extract things
-        # on a page that look like archive URLs.
-        url_regex = spack.url.wildcard_version(aurl)
-
-        # We'll be a bit more liberal and just look for the archive
-        # part, not the full path.
-        url_regex = os.path.basename(url_regex)
-
-        # We need to add a / to the beginning of the regex to prevent
-        # Spack from picking up similarly named packages like:
-        #   https://cran.r-project.org/src/contrib/pls_2.6-0.tar.gz
-        #   https://cran.r-project.org/src/contrib/enpls_5.7.tar.gz
-        #   https://cran.r-project.org/src/contrib/autopls_1.3.tar.gz
-        #   https://cran.r-project.org/src/contrib/matrixpls_1.0.4.tar.gz
-        url_regex = '/' + url_regex
-
-        # We need to add a $ anchor to the end of the regex to prevent
-        # Spack from picking up signature files like:
-        #   .asc
-        #   .md5
-        #   .sha256
-        #   .sig
-        # However, SourceForge downloads still need to end in '/download'.
-        url_regex += r'(\/download)?$'
-
-        regexes.append(url_regex)
-
-    # Build a dict version -> URL from any links that match the wildcards.
-    # Walk through archive_url links first.
-    # Any conflicting versions will be overwritten by the list_url links.
-    versions = {}
-    for url in archive_urls + sorted(links):
-        if any(re.search(r, url) for r in regexes):
-            try:
-                ver = spack.url.parse_version(url)
-                versions[ver] = url
-            except spack.url.UndetectableVersionError:
-                continue
-
-    return versions
+    return pages, links, subcalls, _visited
 
 
 def get_header(headers, header_name):
@@ -581,7 +910,7 @@ def get_header(headers, header_name):
     """
 
     def unfuzz(header):
-        return re.sub(r'[ _-]', '', header).lower()
+        return re.sub(r"[ _-]", "", header).lower()
 
     try:
         return headers[header_name]
@@ -593,14 +922,43 @@ def get_header(headers, header_name):
         raise
 
 
+def parse_etag(header_value):
+    """Parse a strong etag from an ETag: <value> header value.
+    We don't allow for weakness indicators because it's unclear
+    what that means for cache invalidation."""
+    if header_value is None:
+        return None
+
+    # First follow rfc7232 section 2.3 mostly:
+    #  ETag       = entity-tag
+    #  entity-tag = [ weak ] opaque-tag
+    #  weak       = %x57.2F ; "W/", case-sensitive
+    #  opaque-tag = DQUOTE *etagc DQUOTE
+    #  etagc      = %x21 / %x23-7E / obs-text
+    #             ; VCHAR except double quotes, plus obs-text
+    # obs-text    = %x80-FF
+
+    # That means quotes are required.
+    valid = re.match(r'"([\x21\x23-\x7e\x80-\xFF]+)"$', header_value)
+    if valid:
+        return valid.group(1)
+
+    # However, not everybody adheres to the RFC (some servers send
+    # wrong etags, but also s3:// is simply a different standard).
+    # In that case, it's common that quotes are omitted, everything
+    # else stays the same.
+    valid = re.match(r"([\x21\x23-\x7e\x80-\xFF]+)$", header_value)
+
+    return valid.group(1) if valid else None
+
+
 class SpackWebError(spack.error.SpackError):
     """Superclass for Spack web spidering errors."""
 
 
 class NoNetworkConnectionError(SpackWebError):
     """Raised when an operation can't get an internet connection."""
+
     def __init__(self, message, url):
-        super(NoNetworkConnectionError, self).__init__(
-            "No network connection: " + str(message),
-            "URL was: " + str(url))
+        super().__init__("No network connection: " + str(message), "URL was: " + str(url))
         self.url = url
